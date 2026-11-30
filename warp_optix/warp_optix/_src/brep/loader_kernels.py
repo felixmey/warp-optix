@@ -14,7 +14,9 @@ from __future__ import annotations
 import numpy as np
 import warp as wp
 
-wp.set_module_options({"enable_backward": False})
+# No FMA contraction: the loader computes exactly what its NumPy reference does (vertical trim chords,
+# for one, are exactly vertical), on any device.
+wp.set_module_options({"enable_backward": False, "fuse_fp": False})
 
 MAX_ORDER = 8  # B-spline order (degree + 1) the kernels support
 PLANE, CYLINDER, CONE, SPHERE, TORUS, NURBS = range(6)
