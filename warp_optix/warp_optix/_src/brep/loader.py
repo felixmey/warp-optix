@@ -673,108 +673,54 @@ def _solids_closed(kinds, solid, loop_off, eu_off, eu_edge) -> bool:
     return bool(np.all(used % 2 == 0))
 
 
-_CURVE_KERNEL = None
-MAX_KERNEL_ORDER = 8
+_KERNELS = None
 
 
-def _curve_kernel():
-    """A Warp CPU kernel evaluating NURBS curve samples (built on first use, so importing this
-    module needs only NumPy: loader workers run it without the warp_optix package)."""
-    global _CURVE_KERNEL  # noqa: PLW0603
-    if _CURVE_KERNEL is not None:
-        return _CURVE_KERNEL
-    import os  # noqa: PLC0415
+def _kernels():
+    """The loader's Warp kernels (loader_kernels.py), or None without Warp. Loaded by path, so
+    workers need not import the warp_optix package; workers run without CUDA (see load_brep_prims),
+    where Warp's driver probe reports the missing device on stderr: that one message is silenced."""
+    global _KERNELS  # noqa: PLW0603
+    if _KERNELS is None:
+        import importlib.util  # noqa: PLC0415
+        import os  # noqa: PLC0415
+        import sys  # noqa: PLC0415
 
-    import warp as wp  # noqa: PLC0415
-
-    if os.environ.get("CUDA_VISIBLE_DEVICES") == "" and wp._src.context.runtime is None:
-        # A loader worker (no GPU on purpose): Warp's CUDA driver probe reports the missing device
-        # on stderr natively. Silence that one message.
-        saved = os.dup(2)
         try:
-            with open(os.devnull, "w") as null:
-                os.dup2(null.fileno(), 2)
-                wp.init()
-        finally:
-            os.dup2(saved, 2)
-            os.close(saved)
-
-    order_max = MAX_KERNEL_ORDER
-    vec_order = wp.types.vector(length=order_max, dtype=wp.float64)
-
-    def evaluate(
-        curve_of: wp.array(dtype=wp.int32),
-        params: wp.array(dtype=wp.float64),
-        orders: wp.array(dtype=wp.int32),
-        counts: wp.array(dtype=wp.int32),
-        knot_off: wp.array(dtype=wp.int32),
-        cv_off: wp.array(dtype=wp.int32),
-        knots: wp.array(dtype=wp.float64),
-        points: wp.array2d(dtype=wp.float64),
-        weights: wp.array(dtype=wp.float64),
-        out: wp.array2d(dtype=wp.float64),
-    ):
-        """One sample of one curve: NurbsCurve.evaluate's span search, Cox-de Boor and rational sum."""
-        i = wp.tid()
-        c = curve_of[i]
-        k = orders[c]
-        p = k - 1
-        n = counts[c]
-        ko = knot_off[c]
-        t = wp.clamp(params[i], knots[ko + p], knots[ko + n])
-        # span: the last knot index with knots[span] <= t (searchsorted right - 1), in [p, n - 1]
-        lo = int(0)
-        hi = n + k
-        while lo < hi:
-            mid = (lo + hi) // 2
-            if knots[ko + mid] > t:
-                hi = mid
-            else:
-                lo = mid + 1
-        span = wp.clamp(lo - 1, p, n - 1)
-        basis = vec_order()
-        left = vec_order()
-        right = vec_order()
-        basis[0] = wp.float64(1.0)
-        for j in range(1, k):
-            left[j] = t - knots[ko + span + 1 - j]
-            right[j] = knots[ko + span + j] - t
-            saved = wp.float64(0.0)
-            for r in range(j):
-                denom = right[r + 1] + left[j - r]
-                temp = wp.float64(0.0)
-                if denom != wp.float64(0.0):
-                    temp = basis[r] / denom
-                basis[r] = saved + right[r + 1] * temp
-                saved = left[j - r] * temp
-            basis[j] = saved
-        first = cv_off[c] + span - p
-        total = wp.float64(0.0)
-        for d in range(out.shape[1]):
-            out[i, d] = wp.float64(0.0)
-        for r in range(k):
-            w = weights[first + r] * basis[r]
-            total += w
-            for d in range(out.shape[1]):
-                out[i, d] += w * points[first + r, d]
-        for d in range(out.shape[1]):
-            out[i, d] = out[i, d] / total
-
-    _CURVE_KERNEL = wp.kernel(evaluate, enable_backward=False, module="unique")
-    return _CURVE_KERNEL
+            import warp as wp  # noqa: PLC0415
+        except ImportError:
+            _KERNELS = False
+            return None
+        if os.environ.get("CUDA_VISIBLE_DEVICES") == "" and wp._src.context.runtime is None:
+            saved = os.dup(2)
+            try:
+                with open(os.devnull, "w") as null:
+                    os.dup2(null.fileno(), 2)
+                    wp.init()
+            finally:
+                os.dup2(saved, 2)
+                os.close(saved)
+        name = __name__.rpartition(".")[0] + ".loader_kernels"
+        module = sys.modules.get(name)
+        if module is None:
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "loader_kernels.py")
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            spec.loader.exec_module(module)
+        _KERNELS = module
+    return _KERNELS or None
 
 
 def _evaluate_packed_kernel(packed, uses: np.ndarray, cid: np.ndarray, t: np.ndarray) -> np.ndarray | None:
     """Samples ``t`` of the packed curves ``uses[cid]`` on Warp's CPU device (NurbsCurve.evaluate's
     arithmetic: identical results); None if Warp is unavailable or an order is beyond the kernel."""
-    if int(packed.orders[uses].max()) > MAX_KERNEL_ORDER:
+    kernels = _kernels()
+    if kernels is None or int(packed.orders[uses].max()) > kernels.MAX_ORDER:
         return None
-    try:
-        import warp as wp  # noqa: PLC0415
+    import warp as wp  # noqa: PLC0415
 
-        kernel = _curve_kernel()
-    except ImportError:
-        return None
+    kernel = kernels.evaluate_curves
     cvs = np.asarray(packed.cvs, np.float64)
     weights = np.asarray(packed.weights, np.float64)
     if len(weights) != len(cvs):
@@ -1075,6 +1021,73 @@ def _patch_outside_trim(rect, segments, bulges, swap=False) -> bool:
     return np.count_nonzero(heights > c) % 2 == 0
 
 
+def _face_periods(kinds, surfaces, faces, nurbs_index, counts, uo, vo, uk_off, vk_off, cv_off, uk, vk, cvs, w):
+    """Surface.periods of ``faces``: (F, 2); NURBS in one kernel launch when Warp is available."""
+    out = np.array([surfaces[f].periods() if kinds[f] != NURBS else (0.0, 0.0) for f in faces]).reshape(-1, 2)
+    nurbs = np.flatnonzero(np.asarray(kinds)[faces] == NURBS) if len(faces) else np.zeros(0, np.int64)
+    if not len(nurbs):
+        return out
+    kernels = _kernels()
+    index = nurbs_index[faces[nurbs]]
+    orders = np.stack([uo[index], vo[index]], 1)
+    if kernels is None or orders.max() > kernels.MAX_ORDER:
+        out[nurbs] = [surfaces[f].periods() for f in faces[nurbs]]
+        return out
+    import warp as wp  # noqa: PLC0415
+
+    periods = wp.empty(len(index), dtype=wp.vec2d, device="cpu")
+    wp.launch(
+        kernels.nurbs_periods,
+        dim=len(index),
+        inputs=[
+            kernels.array(counts[index].astype(np.int32), wp.int32),
+            kernels.array(orders.astype(np.int32), wp.int32),
+            kernels.array(uk_off[index].astype(np.int32), wp.int32),
+            kernels.array(vk_off[index].astype(np.int32), wp.int32),
+            kernels.array(cv_off[index].astype(np.int32), wp.int32),
+            kernels.array(uk, wp.float64),
+            kernels.array(vk, wp.float64),
+            kernels.array(cvs, wp.vec3d),
+            kernels.array(w, wp.float64),
+        ],
+        outputs=[periods],
+        device="cpu",
+    )
+    out[nurbs] = periods.numpy()
+    return out
+
+
+def _analytic_bounds(kinds, surfaces, faces, face_range, n: int = 24) -> dict:
+    """Surface.bounds of the analytic ``faces`` over their ranges: face -> (lo, hi); one kernel launch
+    when Warp is available."""
+    analytic = [int(f) for f in faces if kinds[f] != NURBS]
+    kernels = _kernels()
+    if not analytic or kernels is None:
+        return {f: surfaces[f].bounds(tuple(face_range[f]), n) for f in analytic}
+    import warp as wp  # noqa: PLC0415
+
+    sel = [surfaces[f] for f in analytic]
+    lo = wp.empty(len(sel), dtype=wp.vec3d, device="cpu")
+    hi = wp.empty(len(sel), dtype=wp.vec3d, device="cpu")
+    wp.launch(
+        kernels.analytic_bounds,
+        dim=len(sel),
+        inputs=[
+            kernels.array(np.array([s_.kind for s_ in sel], np.int32), wp.int32),
+            kernels.array(np.array([s_.origin for s_ in sel], np.float64), wp.vec3d),
+            kernels.array(np.array([s_.x for s_ in sel], np.float64), wp.vec3d),
+            kernels.array(np.array([s_.y for s_ in sel], np.float64), wp.vec3d),
+            kernels.array(np.array([s_.axis for s_ in sel], np.float64), wp.vec3d),
+            kernels.array(np.array([s_.params for s_ in sel], np.float64), wp.vec2d),
+            kernels.array(np.asarray(face_range, np.float64)[analytic], wp.vec4d),
+            n,
+        ],
+        outputs=[lo, hi],
+        device="cpu",
+    )
+    return dict(zip(analytic, zip(lo.numpy(), hi.numpy(), strict=True), strict=True))
+
+
 def load_brep_prim(
     prim,
     world: np.ndarray,
@@ -1171,10 +1184,12 @@ def load_brep_prim(
     # Frames of all analytic surfaces at once (per face, NumPy call overhead dominates).
     frames = {kind: _frame(arr[1], arr[2]) for kind, arr in analytic.items() if len(arr[1])}
     surfaces = []
-    for kind in kinds:
+    nurbs_index = np.full(nfaces, -1, np.int64)  # per face, its NURBS surface record
+    for f, kind in enumerate(kinds):
         i = counters[kind]
         counters[kind] += 1
         if kind == NURBS:
+            nurbs_index[f] = i
             nu, nv = (int(c) for c in nurbs_counts[i])
             pts = n_cvs[cv_off[i] : cv_off[i] + nu * nv].reshape(nu, nv, 3)
             w = n_w[cv_off[i] : cv_off[i] + nu * nv].reshape(nu, nv)
@@ -1271,10 +1286,28 @@ def load_brep_prim(
     face_flags[solid_sides == 1] |= FLAG_SOLID
     if _solids_closed(kinds, solid_sides == 1, loop_off, eu_off, eu_edge):
         face_flags[solid_sides == 1] |= FLAG_CLOSED
+    # Per-face surface work in one kernel launch each (periods, analytic bounds); NumPy otherwise.
+    owned_faces = np.arange(owned.start, owned.stop)
+    face_period[owned_faces] = _face_periods(
+        kinds,
+        surfaces,
+        owned_faces,
+        nurbs_index,
+        nurbs_counts,
+        n_uo,
+        n_vo,
+        uk_off,
+        vk_off,
+        cv_off,
+        n_uk,
+        n_vk,
+        n_cvs,
+        n_w,
+    )
+    analytic_box = _analytic_bounds(kinds, surfaces, owned_faces, face_range)
     for f in owned:
         surface = surfaces[f]
-        period = surface.periods()
-        face_period[f] = period
+        period = tuple(face_period[f])
         loops = [list(range(eu_off[li], eu_off[li + 1])) for li in range(loop_off[f], loop_off[f + 1])]
         loops = [lp for lp in loops if lp]
         if str(trim_type[f]) == "rectangular" and len(loops) <= 1:
@@ -1322,7 +1355,7 @@ def load_brep_prim(
     for f in owned:
         surface = surfaces[f]
         if surface.kind != NURBS:
-            lo, hi = surface.bounds(tuple(face_range[f]))
+            lo, hi = analytic_box[f]
             if f in plane_outlines:
                 outline, bulge = plane_outlines[f]
                 pts = surface.evaluate(outline[:, 0], outline[:, 1])
@@ -1611,12 +1644,11 @@ def load_brep_prims(prims, *, workers: int | None = None, **options) -> list[Bre
         bounds = [0, *np.unique(cuts[(cuts > 0) & (cuts < len(cost))]).tolist(), len(cost)]
         tasks += [(int(cost[f0:f1].sum()), i, (f0, f1)) for f0, f1 in zip(bounds[:-1], bounds[1:])]
     tasks.sort(key=lambda t: -t[0])
-    try:  # build the workers' kernel once, so they only load it from Warp's cache
+    kernels = _kernels()
+    if kernels is not None:  # build the workers' kernels once, so they only load them from Warp's cache
         import warp as wp  # noqa: PLC0415
 
-        wp.load_module(_curve_kernel().module, device="cpu")
-    except ImportError:
-        pass
+        wp.load_module(kernels, device="cpu")
     # Workers run this file as a module of that name (pickled classes resolve to it) without
     # importing the warp_optix package: Warp's import alone takes 0.4 s, 3.4 s when 20 start at once.
     boot = (
