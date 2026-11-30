@@ -505,9 +505,10 @@ def test_opaque_quadric_route_follows_material_overrides(tmp_path):
         api.close()
 
 
-def _write_holed_plate(path, frame_angle=0.0, half_range=1.0):
+def _write_holed_plate(path, frame_angle=0.0, half_range=1.0, pcurve_order=0):
     """A planar face: the square [-1, 1]^2 in z = 0 with a square hole [-0.4, 0.4]^2, line edges.
-    ``frame_angle`` rotates the plane's frame (and so its parameter rectangle) about z."""
+    ``frame_angle`` rotates the plane's frame (and so its parameter rectangle) about z;
+    ``pcurve_order`` > 0 also gives every edge use a UV pcurve of that order (straight)."""
     stage = Usd.Stage.CreateNew(str(path))
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
     UsdGeom.SetStageMetersPerUnit(stage, 1.0)
@@ -547,6 +548,23 @@ def _write_holed_plate(path, frame_angle=0.0, half_range=1.0):
     attr("edge:range", t.DoubleArray, [0.0, 1.0] * 8)
     attr("brep:edge3dLine:curve3d:line:origin", t.Point3dArray, starts)
     attr("brep:edge3dLine:curve3d:line:direction", t.Vector3dArray, directions)
+    if pcurve_order:
+        c, s_ = math.cos(frame_angle), math.sin(frame_angle)
+        cvs, knots = [], []
+        for start, direction in zip(starts, directions, strict=True):
+            for k in range(pcurve_order):
+                x, y = (
+                    start[0] + direction[0] * k / (pcurve_order - 1),
+                    start[1] + direction[1] * k / (pcurve_order - 1),
+                )
+                cvs.append(Gf.Vec2d(c * x + s_ * y, -s_ * x + c * y))  # in the rotated frame
+            knots += [0.0] * pcurve_order + [1.0] * pcurve_order
+        uvb = "brep:curveUv:nurb:"
+        attr(uvb + "vertexCount", t.UIntArray, [pcurve_order] * 8)
+        attr(uvb + "order", t.UIntArray, [pcurve_order] * 8)
+        attr(uvb + "controlVertices", t.Double2Array, cvs)
+        attr(uvb + "knots", t.DoubleArray, knots)
+        attr(uvb + "weights", t.DoubleArray, [1.0] * len(cvs))
     stage.GetRootLayer().Save()
 
 
@@ -862,6 +880,25 @@ def test_nurbs_primitive_kernels_match_the_numpy_loader(tmp_path, monkeypatch):
     np.testing.assert_allclose(fast.cvs, reference.cvs, rtol=0, atol=1e-12)
     np.testing.assert_allclose(fast.prim_bounds, reference.prim_bounds, rtol=0, atol=1e-12)
     np.testing.assert_allclose(fast.prim_tol, reference.prim_tol, rtol=1e-9)
+
+
+@pytest.mark.parametrize("order", [2, 3])
+def test_trim_kernels_match_the_numpy_loader(tmp_path, monkeypatch, order):
+    """Trim loops from pcurves (degree-1 pcurves as corners, others sampled), their chords, slabs and
+    verticals in Warp kernels are the NumPy loader's, bit for bit."""
+    import dataclasses  # noqa: PLC0415
+
+    _write_holed_plate(tmp_path / "plate.usda", frame_angle=0.3, half_range=1.3, pcurve_order=order)
+    stage = Usd.Stage.Open(str(tmp_path / "plate.usda"))
+    prim = stage.GetPrimAtPath("/Plate")
+    fast = loader.load_brep_prim(prim, np.eye(4))
+    assert fast.stats["pcurve_edgeuses"] == 8 and fast.face_flags[0] & loader.FLAG_TRIMMED
+    monkeypatch.setattr(loader, "_kernels", lambda: None)
+    reference = loader.load_brep_prim(prim, np.eye(4))
+    for f in dataclasses.fields(fast):
+        u, v = getattr(fast, f.name), getattr(reference, f.name)
+        if isinstance(u, np.ndarray):
+            np.testing.assert_array_equal(u, v, err_msg=f.name)
 
 
 def test_tori_get_their_own_intersection_program():

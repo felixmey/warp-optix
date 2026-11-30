@@ -718,5 +718,348 @@ def bezier_pieces(
         cv_count[t] = cvs
 
 
+# ---------------------------------------------------------------------------------------------
+# Trim loops in UV (loader._face_loops_uv for faces whose edge uses all have pcurves)
+# ---------------------------------------------------------------------------------------------
+
+
+@wp.func
+def _face_point(
+    kind: int,
+    surface: int,
+    o: wp.vec3d,
+    x: wp.vec3d,
+    y: wp.vec3d,
+    a: wp.vec3d,
+    prm: wp.vec2d,
+    u: wp.float64,
+    v: wp.float64,
+    counts: wp.array2d(dtype=wp.int32),
+    orders: wp.array2d(dtype=wp.int32),
+    uk_off: wp.array(dtype=wp.int32),
+    vk_off: wp.array(dtype=wp.int32),
+    cv_off: wp.array(dtype=wp.int32),
+    uknots: wp.array(dtype=wp.float64),
+    vknots: wp.array(dtype=wp.float64),
+    points: wp.array(dtype=wp.vec3d),
+    weights: wp.array(dtype=wp.float64),
+):
+    """Surface.evaluate of one face at (u, v)."""
+    if kind == NURBS:
+        return _surface_point(surface, u, v, counts, orders, uk_off, vk_off, cv_off, uknots, vknots, points, weights)
+    return _analytic_point(kind, o, x, y, a, prm[0], prm[1], u, v)
+
+
+@wp.func
+def _unwrap(poly: wp.array(dtype=wp.vec2d), first: int, count: int, dim: int, period: wp.float64):
+    """loader._unwrap of one coordinate of poly[first : first + count], in place."""
+    if count < 2:
+        return
+    acc = wp.float64(0.0)
+    prev = poly[first][dim]
+    for i in range(1, count):
+        p = poly[first + i]
+        value = p[dim]
+        acc += wp.rint((value - prev) / period)
+        prev = value
+        p[dim] = value - period * acc
+        poly[first + i] = p
+
+
+@wp.func
+def _shift(poly: wp.array(dtype=wp.vec2d), first: int, count: int, dim: int, delta: wp.float64):
+    for i in range(count):
+        p = poly[first + i]
+        p[dim] = p[dim] + delta
+        poly[first + i] = p
+
+
+@wp.func
+def _face_first_use(face_loop: wp.array(dtype=wp.vec2i), loop_use: wp.array(dtype=wp.vec2i), f: int):
+    return loop_use[face_loop[f][0]][0]
+
+
+@wp.func
+def _face_end_use(face_loop: wp.array(dtype=wp.vec2i), loop_use: wp.array(dtype=wp.vec2i), f: int):
+    fl = face_loop[f]
+    last = loop_use[fl[0] + fl[1] - 1]
+    return last[0] + last[1]
+
+
+@wp.kernel
+def face_loops(
+    face_kind: wp.array(dtype=wp.int32),
+    face_surface: wp.array(dtype=wp.int32),
+    face_origin: wp.array(dtype=wp.vec3d),
+    face_x: wp.array(dtype=wp.vec3d),
+    face_y: wp.array(dtype=wp.vec3d),
+    face_axis: wp.array(dtype=wp.vec3d),
+    face_params: wp.array(dtype=wp.vec2d),
+    face_period: wp.array(dtype=wp.vec2d),
+    face_range: wp.array(dtype=wp.vec4d),
+    face_loop: wp.array(dtype=wp.vec2i),
+    loop_use: wp.array(dtype=wp.vec2i),
+    loop_poly: wp.array(dtype=wp.vec2i),
+    use_edge: wp.array(dtype=wp.int32),
+    use_corners: wp.array(dtype=wp.int32),
+    use_source: wp.array(dtype=wp.vec2i),
+    use_piece: wp.array(dtype=wp.int32),
+    samples: wp.array(dtype=wp.vec2d),
+    corners: wp.array(dtype=wp.vec2d),
+    counts: wp.array2d(dtype=wp.int32),
+    orders: wp.array2d(dtype=wp.int32),
+    uk_off: wp.array(dtype=wp.int32),
+    vk_off: wp.array(dtype=wp.int32),
+    cv_off: wp.array(dtype=wp.int32),
+    uknots: wp.array(dtype=wp.float64),
+    vknots: wp.array(dtype=wp.float64),
+    points: wp.array(dtype=wp.vec3d),
+    weights: wp.array(dtype=wp.float64),
+    seam_at: wp.array(dtype=wp.float64),
+    poly: wp.array(dtype=wp.vec2d),
+    loop_open: wp.array(dtype=wp.int32),
+    loop_box: wp.array(dtype=wp.vec4d),
+    face_gap: wp.array(dtype=wp.float64),
+):
+    """loader._face_loops_uv of one face whose edge uses all have pcurves: each loop's pieces
+    (pcurve samples, or a degree-1 pcurve's corners with midpoints on non-periodic faces) unwrapped
+    across periods, chained onto the previous piece, seam uses placed a period apart, joined with
+    midpoints; open or closed (a loop wrapping along a degenerate line is closed); shifted to
+    overlap the face's range. ``use_piece`` is each use's first point in ``poly``."""
+    f = wp.tid()
+    pu = face_period[f][0]
+    pv = face_period[f][1]
+    rng = face_range[f]
+    gap = wp.float64(0.0)
+    fl = face_loop[f]
+    for li in range(fl[0], fl[0] + fl[1]):
+        lu = loop_use[li]
+        has_prev = int(0)
+        prev_end = wp.vec2d()
+        for e in range(lu[0], lu[0] + lu[1]):
+            first = use_piece[e]
+            src = use_source[e]
+            count = int(0)
+            if use_corners[e] != 0:
+                count = 2 * src[1] - 1
+                for c in range(src[1]):
+                    poly[first + 2 * c] = corners[src[0] + c]
+                    if c > 0:
+                        poly[first + 2 * c - 1] = wp.float64(0.5) * (corners[src[0] + c - 1] + corners[src[0] + c])
+            else:
+                count = src[1]
+                for i in range(count):
+                    poly[first + i] = samples[src[0] + i]
+            if pu != wp.float64(0.0):
+                _unwrap(poly, first, count, 0, pu)
+            if pv != wp.float64(0.0):
+                _unwrap(poly, first, count, 1, pv)
+            if has_prev != 0:
+                if pu != wp.float64(0.0):
+                    _shift(poly, first, count, 0, pu * wp.rint((prev_end[0] - poly[first][0]) / pu))
+                if pv != wp.float64(0.0):
+                    _shift(poly, first, count, 1, pv * wp.rint((prev_end[1] - poly[first][1]) / pv))
+            # A seam: its edge used again by this face. Its previous use's placement decides.
+            edge = use_edge[e]
+            seam = int(0)
+            other = int(-1)
+            for e2 in range(_face_first_use(face_loop, loop_use, f), _face_end_use(face_loop, loop_use, f)):
+                if e2 != e and use_edge[e2] == edge:
+                    seam = 1
+                    if e2 < e:
+                        other = e2
+            if seam != 0:
+                dim = int(1)
+                if pu != wp.float64(0.0):
+                    u_lo = poly[first][0]
+                    u_hi = poly[first][0]
+                    for i in range(count):
+                        u_lo = wp.min(u_lo, poly[first + i][0])
+                        u_hi = wp.max(u_hi, poly[first + i][0])
+                    if u_hi - u_lo < wp.float64(1.0e-6) * pu:
+                        dim = 0
+                period_d = pv
+                if dim == 0:
+                    period_d = pu
+                if period_d != wp.float64(0.0) and other >= 0:
+                    if wp.abs(poly[first][dim] - seam_at[other]) < wp.float64(0.5) * period_d:
+                        _shift(poly, first, count, dim, period_d)
+                seam_at[e] = poly[first][dim]
+            if has_prev != 0:
+                d = poly[first] - prev_end
+                gap = wp.max(gap, wp.max(wp.abs(d[0]), wp.abs(d[1])))
+            prev_end = poly[first + count - 1]
+            has_prev = 1
+        # Join the pieces with midpoints.
+        for e in range(lu[0] + 1, lu[0] + lu[1]):
+            at = use_piece[e]
+            poly[at - 1] = wp.float64(0.5) * (poly[at - 2] + poly[at])
+        lp = loop_poly[li]
+        p0 = poly[lp[0]]
+        p1 = poly[lp[0] + lp[1] - 1]
+        delta = p1 - p0
+        is_open = int(0)
+        if (pu != wp.float64(0.0) and wp.abs(delta[0]) > wp.float64(0.5) * pu) or (
+            pv != wp.float64(0.0) and wp.abs(delta[1]) > wp.float64(0.5) * pv
+        ):
+            # Closed through a degenerate line (pole, apex) if the UV segment between the ends maps to one point.
+            mid = wp.float64(0.5) * (p0 + p1)
+            k = face_kind[f]
+            sf = face_surface[f]
+            ea = _face_point(
+                k,
+                sf,
+                face_origin[f],
+                face_x[f],
+                face_y[f],
+                face_axis[f],
+                face_params[f],
+                p0[0],
+                p0[1],
+                counts,
+                orders,
+                uk_off,
+                vk_off,
+                cv_off,
+                uknots,
+                vknots,
+                points,
+                weights,
+            )
+            eb = _face_point(
+                k,
+                sf,
+                face_origin[f],
+                face_x[f],
+                face_y[f],
+                face_axis[f],
+                face_params[f],
+                mid[0],
+                mid[1],
+                counts,
+                orders,
+                uk_off,
+                vk_off,
+                cv_off,
+                uknots,
+                vknots,
+                points,
+                weights,
+            )
+            lo = wp.vec3d(wp.float64(1.0e300))
+            hi = wp.vec3d(wp.float64(-1.0e300))
+            for i in range(lp[1]):
+                q = poly[lp[0] + i]
+                pt = _face_point(
+                    k,
+                    sf,
+                    face_origin[f],
+                    face_x[f],
+                    face_y[f],
+                    face_axis[f],
+                    face_params[f],
+                    q[0],
+                    q[1],
+                    counts,
+                    orders,
+                    uk_off,
+                    vk_off,
+                    cv_off,
+                    uknots,
+                    vknots,
+                    points,
+                    weights,
+                )
+                lo = wp.min(lo, pt)
+                hi = wp.max(hi, pt)
+            scale = wp.max(hi - lo) + wp.float64(1.0e-30)
+            if wp.length(ea - eb) > wp.float64(1.0e-7) * scale:
+                is_open = 1
+        # Shift the loop to overlap the face's range.
+        lo2 = poly[lp[0]]
+        hi2 = poly[lp[0]]
+        for i in range(lp[1]):
+            lo2 = wp.min(lo2, poly[lp[0] + i])
+            hi2 = wp.max(hi2, poly[lp[0] + i])
+        center = wp.float64(0.5) * (lo2 + hi2)
+        du = wp.float64(0.0)
+        dv = wp.float64(0.0)
+        if pu != wp.float64(0.0):
+            du = pu * wp.rint((wp.float64(0.5) * (rng[0] + rng[1]) - center[0]) / pu)
+            _shift(poly, lp[0], lp[1], 0, du)
+        if pv != wp.float64(0.0):
+            dv = pv * wp.rint((wp.float64(0.5) * (rng[2] + rng[3]) - center[1]) / pv)
+            _shift(poly, lp[0], lp[1], 1, dv)
+        loop_open[li] = is_open
+        loop_box[li] = wp.vec4d(lo2[0] + du, hi2[0] + du, lo2[1] + dv, hi2[1] + dv)
+    face_gap[f] = gap
+
+
+@wp.kernel
+def trim_chords(
+    chord_start: wp.array(dtype=wp.int32),
+    chord_poly: wp.array(dtype=wp.int32),
+    chord_shift: wp.array(dtype=wp.vec2d),
+    chord_face: wp.array(dtype=wp.int32),
+    poly_first: wp.array(dtype=wp.int32),
+    poly_len: wp.array(dtype=wp.int32),
+    poly_closed: wp.array(dtype=wp.int32),
+    points: wp.array(dtype=wp.vec2d),
+    face_swap: wp.array(dtype=wp.int32),
+    face_lo_hi: wp.array(dtype=wp.vec2d),
+    segments: wp.array(dtype=wp.vec4d),
+    bulges: wp.array(dtype=wp.float64),
+    span: wp.array(dtype=wp.vec2d),
+    state: wp.array(dtype=wp.int32),
+):
+    """One chord of loader._build_trim: from a polyline's even sample (``chord_start``) to the next,
+    its bulge from the odd sample between (a closed ring wraps through the midpoint of its ends),
+    shifted by a period copy, swapped to (a, c) on FLAG_SWAP faces; ``span`` is its a-extent
+    grown by the bulge, ``state`` 1 kept, 2 vertical (dropped from the slab test), 0 outside."""
+    i = wp.tid()
+    pl = chord_poly[i]
+    first = poly_first[pl]
+    n = poly_len[pl]
+    k = chord_start[i]
+    p0 = points[first + k]
+    pm = wp.vec2d()
+    p1 = wp.vec2d()
+    if poly_closed[pl] != 0 and k + 1 >= n:  # the ring's closing chord: last sample -> midpoint -> first
+        pm = wp.float64(0.5) * (points[first + n - 1] + points[first])
+        p1 = points[first]
+    else:
+        pm = points[first + k + 1]
+        if poly_closed[pl] != 0 and k + 2 >= n:
+            p1 = wp.float64(0.5) * (points[first + n - 1] + points[first])
+        else:
+            p1 = points[first + k + 2]
+    chord = p1 - p0
+    length = wp.sqrt(chord[0] * chord[0] + chord[1] * chord[1])
+    offset = pm - p0
+    bulge = wp.float64(0.0)
+    if length > wp.float64(0.0):
+        bulge = (chord[0] * offset[1] - chord[1] * offset[0]) / length
+    sh = chord_shift[i]
+    seg = wp.vec4d(p0[0] + sh[0], p0[1] + sh[1], p1[0] + sh[0], p1[1] + sh[1])
+    f = chord_face[i]
+    if face_swap[f] != 0:
+        seg = wp.vec4d(seg[1], seg[0], seg[3], seg[2])
+        bulge = -bulge
+    lh = face_lo_hi[f]
+    width = wp.max(lh[1] - lh[0], wp.float64(1.0e-12))
+    reach = wp.abs(bulge)
+    a = wp.min(seg[0], seg[2]) - reach
+    b = wp.max(seg[0], seg[2]) + reach
+    segments[i] = seg
+    bulges[i] = bulge
+    span[i] = wp.vec2d(a, b)
+    st = int(0)
+    if b >= lh[0] - wp.float64(1.0e-9) * width and a <= lh[1] + wp.float64(1.0e-9) * width:
+        st = 2
+        if b > a:
+            st = 1
+    state[i] = st
+
+
 def array(values, dtype, device="cpu"):
     return wp.array(np.ascontiguousarray(values), dtype=dtype, device=device)

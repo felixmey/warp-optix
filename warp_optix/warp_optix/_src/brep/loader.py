@@ -787,6 +787,9 @@ def _sample_pcurves(prim_data, first: int, end: int) -> dict:
     if values is None:  # no Warp, or an order beyond the kernel's
         curves = [packed.curve(int(eu)) for eu in uses]
         values = np.concatenate(evaluate_curves(curves, np.split(t, np.cumsum(m)[:-1])))
+    starts = np.cumsum(m) - m
+    prim_data["pcurve_buffer"] = values
+    prim_data["pcurve_start"] = dict(zip(uses.tolist(), starts.tolist(), strict=True))
     return dict(zip(uses.tolist(), np.split(values, np.cumsum(m)[:-1]), strict=True))
 
 
@@ -1209,6 +1212,261 @@ def _nurbs_pieces(
     )
 
 
+def _face_loops_batched(
+    prim_data,
+    faces,
+    face_loops,
+    surfaces,
+    kinds,
+    face_range,
+    face_period,
+    nurbs_index,
+    counts,
+    uo,
+    vo,
+    uk_off,
+    vk_off,
+    cv_off,
+    uk,
+    vk,
+    cvs,
+    w,
+) -> dict:
+    """_face_loops_uv of the ``faces`` whose edge uses all have pcurves, in one kernel launch:
+    face -> (closed polylines, open polylines). Other faces are left to _face_loops_uv (projected edges
+    chain Newton seeds from loop to loop)."""
+    kernels = _kernels()
+    packed = prim_data["uv_curves"]
+    start = prim_data.get("pcurve_start", {})
+    if kernels is None or packed is None or not faces:
+        return {}
+    import warp as wp  # noqa: PLC0415
+
+    eu_edge = prim_data["edgeuse_edge"]
+    sel, uses, use_edge, use_corners, use_source, use_piece, loop_poly = [], [], [], [], [], [], []
+    face_loop, loop_use = [], []
+    total = 0
+    for f in faces:
+        loops = face_loops[f]
+        if not loops or not all(e in start for lp in loops for e in lp):
+            continue
+        corner_ok = not np.any(face_period[f])  # a degree-1 pcurve is its control polygon there
+        sel.append(f)
+        face_loop.append((len(loop_use), len(loops)))
+        for lp in loops:
+            loop_use.append((len(uses), len(lp)))
+            first_point = total
+            for e in lp:
+                corners = corner_ok and int(packed.orders[e]) == 2
+                if corners:
+                    n = int(packed.counts[e])
+                    use_source.append((int(packed.cv_offsets[e]), n))
+                    length = 2 * n - 1
+                else:
+                    length = int(len(prim_data["pcurve_samples"][e]))
+                    use_source.append((int(start[e]), length))
+                if e != lp[0]:
+                    total += 1  # the joining midpoint
+                use_piece.append(total)
+                total += length
+                uses.append(e)
+                use_edge.append(int(eu_edge[e]))
+                use_corners.append(int(corners))
+            loop_poly.append((first_point, total - first_point))
+    if not sel:
+        return {}
+    a = kernels.array
+    sf = [surfaces[f] for f in sel]
+    nurbs = counts is not None
+
+    def nurbs_arr(values, dtype, empty):
+        return a(values if nurbs else empty, dtype)
+
+    poly = wp.empty(max(total, 1), dtype=wp.vec2d, device="cpu")
+    loop_open = wp.empty(len(loop_use), dtype=wp.int32, device="cpu")
+    loop_box = wp.empty(len(loop_use), dtype=wp.vec4d, device="cpu")
+    gap = wp.empty(len(sel), dtype=wp.float64, device="cpu")
+    wp.launch(
+        kernels.face_loops,
+        len(sel),
+        [
+            a(np.array([s_.kind for s_ in sf], np.int32), wp.int32),
+            a(np.array([max(int(nurbs_index[f]), 0) for f in sel], np.int32), wp.int32),
+            a(np.array([s_.origin for s_ in sf], np.float64), wp.vec3d),
+            a(np.array([s_.x for s_ in sf], np.float64), wp.vec3d),
+            a(np.array([s_.y for s_ in sf], np.float64), wp.vec3d),
+            a(np.array([s_.axis for s_ in sf], np.float64), wp.vec3d),
+            a(np.array([s_.params for s_ in sf], np.float64), wp.vec2d),
+            a(np.asarray(face_period, np.float64)[sel], wp.vec2d),
+            a(np.asarray(face_range, np.float64)[sel], wp.vec4d),
+            a(np.array(face_loop, np.int32), wp.vec2i),
+            a(np.array(loop_use, np.int32), wp.vec2i),
+            a(np.array(loop_poly, np.int32), wp.vec2i),
+            a(np.array(use_edge, np.int32), wp.int32),
+            a(np.array(use_corners, np.int32), wp.int32),
+            a(np.array(use_source, np.int32), wp.vec2i),
+            a(np.array(use_piece, np.int32), wp.int32),
+            a(prim_data.get("pcurve_buffer", np.zeros((1, 2))), wp.vec2d),
+            a(np.asarray(packed.cvs, np.float64), wp.vec2d),
+            nurbs_arr(counts.astype(np.int32) if nurbs else None, wp.int32, np.zeros((1, 2), np.int32)),
+            nurbs_arr(np.stack([uo, vo], 1).astype(np.int32) if nurbs else None, wp.int32, np.zeros((1, 2), np.int32)),
+            nurbs_arr(uk_off[:-1].astype(np.int32) if nurbs else None, wp.int32, np.zeros(1, np.int32)),
+            nurbs_arr(vk_off[:-1].astype(np.int32) if nurbs else None, wp.int32, np.zeros(1, np.int32)),
+            nurbs_arr(cv_off[:-1].astype(np.int32) if nurbs else None, wp.int32, np.zeros(1, np.int32)),
+            nurbs_arr(uk, wp.float64, np.zeros(1)),
+            nurbs_arr(vk, wp.float64, np.zeros(1)),
+            nurbs_arr(cvs, wp.vec3d, np.zeros((1, 3))),
+            nurbs_arr(w, wp.float64, np.zeros(1)),
+            wp.zeros(len(uses), dtype=wp.float64, device="cpu"),
+        ],
+        outputs=[poly, loop_open, loop_box, gap],
+        device="cpu",
+    )
+    points, is_open = poly.numpy(), loop_open.numpy()
+    stats = prim_data["stats"]
+    stats["pcurve_edgeuses"] = stats.get("pcurve_edgeuses", 0) + len(uses)
+    if len(sel):
+        stats["max_uv_gap"] = max(stats.get("max_uv_gap", 0.0), float(gap.numpy().max()))
+    out = {}
+    for f, (l0, ln) in zip(sel, face_loop, strict=True):
+        closed, open_ = [], []
+        for li in range(l0, l0 + ln):
+            p0, pn = loop_poly[li]
+            (open_ if is_open[li] else closed).append(points[p0 : p0 + pn])
+        out[f] = (closed, open_)
+    return out
+
+
+def _build_trims_batched(face_polys: dict, face_range, face_period, num_slabs: int) -> dict | None:
+    """_build_trim and _trims_range of every face in ``face_polys`` (face -> (closed, open)
+    polylines) at once: chords in a kernel launch, then order-preserving compaction, the range test
+    and slab bucketing over the whole prim. face -> (segments, bulges, slab starts, members,
+    (lo, slabs per unit), verticals, swap, trims the range). None without Warp."""
+    kernels = _kernels()
+    if kernels is None:
+        return None
+    import warp as wp  # noqa: PLC0415
+
+    faces = list(face_polys)
+    if not faces:
+        return {}
+    polys, closed_flags, poly_face, swaps, shifts = [], [], [], [], []
+    for k, f in enumerate(faces):
+        closed, open_ = face_polys[f]
+        pu, pv = face_period[f]
+        open_in_v = any(np.ptp(p[:, 1]) > 0.5 * pv for p in open_) if pv else False
+        open_in_u = any(np.ptp(p[:, 0]) > 0.5 * pu for p in open_) if pu else False
+        swaps.append(open_in_v and not open_in_u)
+        su = (-pu, 0.0, pu) if pu else (0.0,)
+        sv = (-pv, 0.0, pv) if pv else (0.0,)
+        grid = np.array([(a, b) for a in su for b in sv], np.float64)
+        for poly, close in [(p, True) for p in closed] + [(p, False) for p in open_]:
+            polys.append(poly)
+            closed_flags.append(close)
+            poly_face.append(k)
+            shifts.append(grid)
+    lens = np.array([len(p) for p in polys], np.int64)
+    closed_flags = np.array(closed_flags, bool)
+    poly_face = np.array(poly_face, np.int64)
+    per_copy = np.where(closed_flags, (lens + 1) // 2, (lens - 1) // 2)
+    copies = np.array([len(g) for g in shifts], np.int64)
+    chords_per_poly = per_copy * copies
+    total = int(chords_per_poly.sum())
+    poly_first = np.cumsum(lens) - lens
+    # chord -> poly, its copy and its index within the copy (poly-major, then shift, then chord)
+    chord_poly = np.repeat(np.arange(len(polys)), chords_per_poly)
+    within = np.arange(total) - np.repeat(np.cumsum(chords_per_poly) - chords_per_poly, chords_per_poly)
+    copy = within // np.maximum(per_copy[chord_poly], 1)
+    chord_start = 2 * (within - copy * per_copy[chord_poly])
+    shift_table = np.concatenate(shifts) if shifts else np.zeros((0, 2))
+    shift_base = np.cumsum(copies) - copies
+    chord_shift = shift_table[shift_base[chord_poly] + copy] if total else np.zeros((0, 2))
+    chord_face = poly_face[chord_poly]
+    rng = np.asarray(face_range, np.float64)[faces]
+    swaps = np.array(swaps, bool)
+    lo_hi = np.where(swaps[:, None], rng[:, 2:4], rng[:, 0:2])
+    a = kernels.array
+    seg = wp.empty(max(total, 1), dtype=wp.vec4d, device="cpu")
+    bulge = wp.empty(max(total, 1), dtype=wp.float64, device="cpu")
+    span = wp.empty(max(total, 1), dtype=wp.vec2d, device="cpu")
+    state = wp.empty(max(total, 1), dtype=wp.int32, device="cpu")
+    if total:
+        wp.launch(
+            kernels.trim_chords,
+            total,
+            [
+                a(chord_start.astype(np.int32), wp.int32),
+                a(chord_poly.astype(np.int32), wp.int32),
+                a(chord_shift, wp.vec2d),
+                a(chord_face.astype(np.int32), wp.int32),
+                a(poly_first.astype(np.int32), wp.int32),
+                a(lens.astype(np.int32), wp.int32),
+                a(closed_flags.astype(np.int32), wp.int32),
+                a(np.concatenate(polys).astype(np.float64), wp.vec2d),
+                a(swaps.astype(np.int32), wp.int32),
+                a(lo_hi, wp.vec2d),
+            ],
+            outputs=[seg, bulge, span, state],
+            device="cpu",
+        )
+    seg, bulge, span, state = seg.numpy()[:total], bulge.numpy()[:total], span.numpy()[:total], state.numpy()[:total]
+    keep = state == 1
+    vertical = state == 2
+    kept_face = chord_face[keep]
+    k_seg, k_bulge, k_span = seg[keep], bulge[keep], span[keep]
+    count = np.bincount(kept_face, minlength=len(faces))
+    seg_first = np.cumsum(count) - count
+    # _trims_range: every chord straight and along one side of the face's range.
+    a_lo, a_hi = lo_hi[:, 0], lo_hi[:, 1]
+    c_lo_hi = np.where(swaps[:, None], rng[:, 0:2], rng[:, 2:4])
+    ea = 1.0e-6 * np.maximum(a_hi - a_lo, 1.0e-12)
+    ec = 1.0e-6 * np.maximum(c_lo_hi[:, 1] - c_lo_hi[:, 0], 1.0e-12)
+    kf = kept_face
+    pa, pc = k_seg[:, [0, 2]], k_seg[:, [1, 3]]
+    on_side = (
+        (np.abs(pa - a_lo[kf, None]) <= ea[kf, None]).all(axis=1)
+        | (np.abs(pa - a_hi[kf, None]) <= ea[kf, None]).all(axis=1)
+        | (np.abs(pc - c_lo_hi[kf, 0, None]) <= ec[kf, None]).all(axis=1)
+        | (np.abs(pc - c_lo_hi[kf, 1, None]) <= ec[kf, None]).all(axis=1)
+    )
+    straight = np.abs(k_bulge) <= np.minimum(ea, ec)[kf]
+    off_side = np.bincount(kf, weights=~(on_side & straight), minlength=len(faces))
+    # Slab buckets: each chord in every slab its a-span covers, per face by slab, chords in order.
+    width = np.maximum(a_hi - a_lo, 1e-12)
+    first = np.clip(np.floor((k_span[:, 0] - a_lo[kf]) / width[kf] * num_slabs).astype(np.int64), 0, num_slabs - 1)
+    last = np.clip(np.floor((k_span[:, 1] - a_lo[kf]) / width[kf] * num_slabs).astype(np.int64), 0, num_slabs - 1)
+    reps = last - first + 1
+    pair_seg = np.repeat(np.arange(len(kf)), reps)
+    pair_slab = np.repeat(first, reps) + (np.arange(reps.sum()) - np.repeat(np.cumsum(reps) - reps, reps))
+    key = kf[pair_seg] * num_slabs + pair_slab
+    order = np.argsort(key, kind="stable")
+    members = pair_seg[order] - seg_first[kf[pair_seg[order]]]
+    sorted_key = key[order]
+    slab_bounds = np.searchsorted(sorted_key, np.arange(len(faces) * num_slabs + 1))
+    pair_first = slab_bounds[np.arange(len(faces)) * num_slabs]
+    v_face = chord_face[vertical]
+    v_seg = seg[vertical]
+    verticals = np.stack([v_seg[:, 0], np.minimum(v_seg[:, 1], v_seg[:, 3]), np.maximum(v_seg[:, 1], v_seg[:, 3])], 1)
+    v_count = np.bincount(v_face, minlength=len(faces))
+    v_first = np.cumsum(v_count) - v_count
+    out = {}
+    for k, f in enumerate(faces):
+        s0, n = seg_first[k], count[k]
+        p0 = pair_first[k]
+        starts = slab_bounds[k * num_slabs : (k + 1) * num_slabs + 1] - p0
+        out[f] = (
+            k_seg[s0 : s0 + n],
+            k_bulge[s0 : s0 + n],
+            starts,
+            members[p0 : p0 + starts[-1]],
+            (a_lo[k], num_slabs / width[k]),
+            verticals[v_first[k] : v_first[k] + v_count[k]],
+            bool(swaps[k]),
+            n > 0 and off_side[k] == 0,
+        )
+    return out
+
+
 def load_brep_prim(
     prim,
     world: np.ndarray,
@@ -1426,26 +1684,60 @@ def load_brep_prim(
         n_w,
     )
     analytic_box = _analytic_bounds(kinds, surfaces, owned_faces, face_range)
+    face_loops = {}
     for f in owned:
-        surface = surfaces[f]
-        period = tuple(face_period[f])
         loops = [list(range(eu_off[li], eu_off[li + 1])) for li in range(loop_off[f], loop_off[f + 1])]
         loops = [lp for lp in loops if lp]
-        if str(trim_type[f]) == "rectangular" and len(loops) <= 1:
+        if not (str(trim_type[f]) == "rectangular" and len(loops) <= 1):
+            face_loops[f] = loops
+    batched_loops = _face_loops_batched(
+        prim_data,
+        list(face_loops),
+        face_loops,
+        surfaces,
+        kinds,
+        face_range,
+        face_period,
+        nurbs_index,
+        nurbs_counts,
+        n_uo,
+        n_vo,
+        uk_off,
+        vk_off,
+        cv_off,
+        n_uk,
+        n_vk,
+        n_cvs,
+        n_w,
+    )
+    face_polys = {}
+    for f in owned:
+        if f not in face_loops:
+            continue
+        if f in batched_loops:
+            face_polys[f] = batched_loops[f]
             continue
         try:
-            closed, open_ = _face_loops_uv(prim_data, surface, face_range[f], loops, period)
+            face_polys[f] = _face_loops_uv(prim_data, surfaces[f], face_range[f], face_loops[f], tuple(face_period[f]))
         except Exception as error:  # keep rendering the untrimmed face
             stats.setdefault("trim_failures", []).append((f, repr(error)))
-            continue
-        open_in_v = any(np.ptp(p[:, 1]) > 0.5 * period[1] for p in open_) if period[1] else False
-        open_in_u = any(np.ptp(p[:, 0]) > 0.5 * period[0] for p in open_) if period[0] else False
-        swap = open_in_v and not open_in_u
-        segs, bulges, starts, members, (lo, scale), verticals = _build_trim(
-            closed, open_, face_range[f], period, swap, num_slabs
-        )
-        if not len(segs) or _trims_range(segs, bulges, face_range[f], swap):
-            continue
+    trims = _build_trims_batched(face_polys, face_range, face_period, num_slabs)
+    for f, (closed, open_) in face_polys.items():
+        surface = surfaces[f]
+        period = tuple(face_period[f])
+        if trims is not None:
+            segs, bulges, starts, members, (lo, scale), verticals, swap, rectangular = trims[f]
+            if not len(segs) or rectangular:
+                continue
+        else:
+            open_in_v = any(np.ptp(p[:, 1]) > 0.5 * period[1] for p in open_) if period[1] else False
+            open_in_u = any(np.ptp(p[:, 0]) > 0.5 * period[0] for p in open_) if period[0] else False
+            swap = open_in_v and not open_in_u
+            segs, bulges, starts, members, (lo, scale), verticals = _build_trim(
+                closed, open_, face_range[f], period, swap, num_slabs
+            )
+            if not len(segs) or _trims_range(segs, bulges, face_range[f], swap):
+                continue
         if len(verticals):
             all_verticals.append(np.concatenate([np.full((len(verticals), 1), float(f)), verticals], 1))
         face_flags[f] |= FLAG_TRIMMED | (FLAG_SWAP if swap else 0)
