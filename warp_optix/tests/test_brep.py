@@ -505,8 +505,9 @@ def test_opaque_quadric_route_follows_material_overrides(tmp_path):
         api.close()
 
 
-def _write_holed_plate(path):
-    """A planar face: the square [-1, 1]^2 in z = 0 with a square hole [-0.4, 0.4]^2, line edges."""
+def _write_holed_plate(path, frame_angle=0.0, half_range=1.0):
+    """A planar face: the square [-1, 1]^2 in z = 0 with a square hole [-0.4, 0.4]^2, line edges.
+    ``frame_angle`` rotates the plane's frame (and so its parameter rectangle) about z."""
     stage = Usd.Stage.CreateNew(str(path))
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
     UsdGeom.SetStageMetersPerUnit(stage, 1.0)
@@ -532,10 +533,11 @@ def _write_holed_plate(path):
     attr("faceuse:faceIndex", t.UIntArray, [0, 0])
     attr("faceuse:orientationType", t.TokenArray, ["same", "opposite"])
     attr("face:surfaceType", t.TokenArray, ["BrepSurfacePlaneAPI"])
-    attr("face:range", t.Double2Array, [Gf.Vec2d(-1.0, -1.0), Gf.Vec2d(1.0, 1.0)])
+    attr("face:range", t.Double2Array, [Gf.Vec2d(-half_range, -half_range), Gf.Vec2d(half_range, half_range)])
     attr("brep:surface:plane:origin", t.Point3dArray, [Gf.Vec3d(0.0)])
     attr("brep:surface:plane:axis", t.Vector3dArray, [Gf.Vec3d(0.0, 0.0, 1.0)])
-    attr("brep:surface:plane:refDirection", t.Vector3dArray, [Gf.Vec3d(1.0, 0.0, 0.0)])
+    ref = Gf.Vec3d(math.cos(frame_angle), math.sin(frame_angle), 0.0)
+    attr("brep:surface:plane:refDirection", t.Vector3dArray, [ref])
     attr("face:trimType", t.TokenArray, ["general"])
     attr("face:loopCount", t.UIntArray, [2])
     attr("loop:edgeuseCount", t.UIntArray, [4, 4])
@@ -631,6 +633,21 @@ def test_trim_cells_kernel_matches_the_numpy_reference(tmp_path, device):
             want = np.stack([_reference_trim_cells(prim, 0, rect, n) for rect in rects])
             np.testing.assert_array_equal(got, want)
             assert not want.all()  # the trims cull cells
+
+
+def test_trimmed_plane_bounds_follow_the_trim_not_the_rotated_range(tmp_path):
+    """A plane whose frame is rotated in the plane has a parameter rectangle whose box is far larger
+    than the face: its primitive's AABB is the trim outline's box."""
+    angle = math.radians(30.0)
+    reach = math.cos(angle) + math.sin(angle)  # the square's extent in the rotated frame
+    _write_holed_plate(tmp_path / "plate.usda", frame_angle=angle, half_range=reach)
+    stage = Usd.Stage.Open(str(tmp_path / "plate.usda"))
+    plate = loader.load_brep_prim(stage.GetPrimAtPath("/Plate"), np.eye(4))
+    assert plate.face_flags[0] & loader.FLAG_TRIMMED
+    lo, hi = np.asarray(plate.prim_bounds, np.float64).reshape(-1, 6)[0].reshape(2, 3)
+    np.testing.assert_allclose(lo[:2], [-1.0, -1.0], atol=1e-4)
+    np.testing.assert_allclose(hi[:2], [1.0, 1.0], atol=1e-4)
+    assert lo[0] <= -1.0 and hi[0] >= 1.0 and lo[1] <= -1.0 and hi[1] >= 1.0  # still encloses the face
 
 
 def test_tori_get_their_own_intersection_program():

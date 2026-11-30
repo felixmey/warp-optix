@@ -972,6 +972,7 @@ def load_brep_prim(
     seg_base = 0
     patch_trims = {}
     owned = range(*faces) if faces is not None else range(nfaces)
+    plane_outlines = {}
     face_flags[flip] |= FLAG_FLIP
     face_flags[solid_sides == 1] |= FLAG_SOLID
     if _solids_closed(kinds, solid_sides == 1, loop_off, eu_off, eu_edge):
@@ -996,6 +997,11 @@ def load_brep_prim(
         if not len(segs) or _trims_range(segs, bulges, face_range[f], swap):
             continue
         face_flags[f] |= FLAG_TRIMMED | (FLAG_SWAP if swap else 0)
+        if surface.kind == PLANE:
+            # A plane maps its trim loops linearly: their box is the face's, far tighter than the
+            # range rectangle's when the face frame is rotated in the plane.
+            outline = np.concatenate([np.asarray(p, dtype=np.float64).reshape(-1, 2) for p in closed + open_])
+            plane_outlines[f] = (outline, float(np.max(np.abs(bulges))) if len(bulges) else 0.0)
         if surface.kind == NURBS and not np.any(period):
             patch_trims[f] = (
                 segs.astype(np.float32).astype(np.float64),
@@ -1019,6 +1025,12 @@ def load_brep_prim(
         surface = surfaces[f]
         if surface.kind != NURBS:
             lo, hi = surface.bounds(tuple(face_range[f]))
+            if f in plane_outlines:
+                outline, bulge = plane_outlines[f]
+                pts = surface.evaluate(outline[:, 0], outline[:, 1])
+                pad = bulge + 1e-6 * float(np.max(hi - lo) + 1e-12)
+                lo = np.maximum(lo, pts.min(axis=0) - pad)
+                hi = np.minimum(hi, pts.max(axis=0) + pad)
             prim_kind.append(surface.kind)
             prim_face.append(f)
             prim_bounds.append(np.concatenate([lo, hi]))
