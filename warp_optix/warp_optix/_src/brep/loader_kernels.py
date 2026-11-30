@@ -260,5 +260,463 @@ def analytic_bounds(
     hi_out[f] = hi + wp.vec3d(pad)
 
 
+# ---------------------------------------------------------------------------------------------
+# NURBS surface -> rational Bezier spans -> flat sub-patches (loader.bezier_subpatches,
+# split_elongated, to_bicubic and the primitive records of load_brep_prim)
+# ---------------------------------------------------------------------------------------------
+
+_mat8 = wp.types.matrix(shape=(MAX_ORDER, MAX_ORDER), dtype=wp.float64)
+_vec16i = wp.types.vector(length=16, dtype=wp.int32)
+
+
+@wp.struct
+class Net:
+    """A rational Bezier patch: homogeneous control points (x w, y w, z w, w), nu x nv of them."""
+
+    x: _mat8
+    y: _mat8
+    z: _mat8
+    w: _mat8
+    nu: int
+    nv: int
+
+
+@wp.func
+def _get(net: Net, i: int, j: int):
+    return wp.vec4d(net.x[i, j], net.y[i, j], net.z[i, j], net.w[i, j])
+
+
+@wp.func
+def _euclid(net: Net, i: int, j: int):
+    return wp.vec3d(net.x[i, j], net.y[i, j], net.z[i, j]) / net.w[i, j]
+
+
+@wp.func
+def _at(net: Net, axis: int, a: int, b: int):
+    """Control point a along ``axis`` in line b of the other direction."""
+    if axis == 0:
+        return _get(net, a, b)
+    return _get(net, b, a)
+
+
+@wp.func
+def _blossom(
+    knots: wp.array(dtype=wp.float64),
+    ko: int,
+    span: int,
+    k: int,
+    r: int,
+    a: wp.float64,
+    b: wp.float64,
+    local: Net,
+    line: int,
+    axis: int,
+):
+    """Bezier control point r of the curve's knot span [a, b]: the blossom at (a x (p - r), b x r)
+    by de Boor with one parameter per level, from the span's p + 1 control points (line ``line``
+    of ``local`` along ``axis``)."""
+    p = k - 1
+    dx = _vec_order()
+    dy = _vec_order()
+    dz = _vec_order()
+    dw = _vec_order()
+    for j in range(k):
+        h = _at(local, axis, j, line)
+        dx[j] = h[0]
+        dy[j] = h[1]
+        dz[j] = h[2]
+        dw[j] = h[3]
+    for lev in range(1, k):
+        t = a
+        if lev > p - r:
+            t = b
+        for jj in range(p, lev - 1, -1):
+            g = span - p + jj  # global knot index of control point jj
+            denom = knots[ko + g + p + 1 - lev] - knots[ko + g]
+            alpha = wp.float64(0.0)
+            if denom != wp.float64(0.0):
+                alpha = (t - knots[ko + g]) / denom
+            beta = wp.float64(1.0) - alpha
+            dx[jj] = beta * dx[jj - 1] + alpha * dx[jj]
+            dy[jj] = beta * dy[jj - 1] + alpha * dy[jj]
+            dz[jj] = beta * dz[jj - 1] + alpha * dz[jj]
+            dw[jj] = beta * dw[jj - 1] + alpha * dw[jj]
+    return wp.vec4d(dx[p], dy[p], dz[p], dw[p])
+
+
+@wp.func
+def _span_net(
+    s: int,
+    su: int,
+    sv: int,
+    counts: wp.array2d(dtype=wp.int32),
+    orders: wp.array2d(dtype=wp.int32),
+    uk_off: wp.array(dtype=wp.int32),
+    vk_off: wp.array(dtype=wp.int32),
+    cv_off: wp.array(dtype=wp.int32),
+    uknots: wp.array(dtype=wp.float64),
+    vknots: wp.array(dtype=wp.float64),
+    points: wp.array(dtype=wp.vec3d),
+    weights: wp.array(dtype=wp.float64),
+):
+    """The rational Bezier patch of surface s over knot spans (su, sv)."""
+    nv = counts[s, 1]
+    ku = orders[s, 0]
+    kv = orders[s, 1]
+    local = Net()
+    local.nu = ku
+    local.nv = kv
+    for i in range(ku):
+        for j in range(kv):
+            c = cv_off[s] + (su - ku + 1 + i) * nv + sv - kv + 1 + j
+            w = weights[c]
+            q = points[c]
+            local.x[i, j] = q[0] * w
+            local.y[i, j] = q[1] * w
+            local.z[i, j] = q[2] * w
+            local.w[i, j] = w
+    a = uknots[uk_off[s] + su]
+    b = uknots[uk_off[s] + su + 1]
+    along_u = local
+    for j in range(kv):
+        for r in range(ku):
+            h = _blossom(uknots, uk_off[s], su, ku, r, a, b, local, j, 0)
+            along_u.x[r, j] = h[0]
+            along_u.y[r, j] = h[1]
+            along_u.z[r, j] = h[2]
+            along_u.w[r, j] = h[3]
+    a = vknots[vk_off[s] + sv]
+    b = vknots[vk_off[s] + sv + 1]
+    out = along_u
+    for i in range(ku):
+        for r in range(kv):
+            h = _blossom(vknots, vk_off[s], sv, kv, r, a, b, along_u, i, 1)
+            out.x[i, r] = h[0]
+            out.y[i, r] = h[1]
+            out.z[i, r] = h[2]
+            out.w[i, r] = h[3]
+    return out
+
+
+@wp.func
+def _flatness(net: Net, axis: int):
+    """loader._flatness: the largest distance of control points from their line's end chord."""
+    n = net.nu
+    m = net.nv
+    if axis == 1:
+        n = net.nv
+        m = net.nu
+    deg = n - 1
+    worst = wp.float64(0.0)
+    if deg < 1:
+        return worst
+    step = wp.float64(1.0) / wp.float64(deg)
+    for b in range(m):
+        p0 = _at_euclid(net, axis, 0, b)
+        p1 = _at_euclid(net, axis, deg, b)
+        for a in range(n):
+            t = wp.float64(a) * step
+            if a == deg:
+                t = wp.float64(1.0)
+            chord = (wp.float64(1.0) - t) * p0 + t * p1
+            worst = wp.max(worst, wp.length(_at_euclid(net, axis, a, b) - chord))
+    return worst
+
+
+@wp.func
+def _at_euclid(net: Net, axis: int, a: int, b: int):
+    if axis == 0:
+        return _euclid(net, a, b)
+    return _euclid(net, b, a)
+
+
+@wp.func
+def _extent(net: Net, axis: int):
+    """loader._extent: the longest control polyline along ``axis``."""
+    n = net.nu
+    m = net.nv
+    if axis == 1:
+        n = net.nv
+        m = net.nu
+    longest = wp.float64(0.0)
+    for b in range(m):
+        total = wp.float64(0.0)
+        for a in range(n - 1):
+            total += wp.length(_at_euclid(net, axis, a + 1, b) - _at_euclid(net, axis, a, b))
+        longest = wp.max(longest, total)
+    return longest
+
+
+@wp.func
+def _half(net: Net, axis: int, upper: int):
+    """loader._split_bezier at 0.5 along ``axis``: the lower (0) or upper (1) half."""
+    n = net.nu
+    m = net.nv
+    if axis == 1:
+        n = net.nv
+        m = net.nu
+    deg = n - 1
+    out = net
+    for b in range(m):
+        wx = _vec_order()
+        wy = _vec_order()
+        wz = _vec_order()
+        ww = _vec_order()
+        for a in range(n):
+            i = a
+            j = b
+            if axis == 1:
+                i = b
+                j = a
+            wx[a] = net.x[i, j]
+            wy[a] = net.y[i, j]
+            wz[a] = net.z[i, j]
+            ww[a] = net.w[i, j]
+        for r in range(deg + 1):
+            if r > 0:
+                for a in range(deg - r + 1):
+                    wx[a] = wp.float64(0.5) * (wx[a] + wx[a + 1])
+                    wy[a] = wp.float64(0.5) * (wy[a] + wy[a + 1])
+                    wz[a] = wp.float64(0.5) * (wz[a] + wz[a + 1])
+                    ww[a] = wp.float64(0.5) * (ww[a] + ww[a + 1])
+            src = 0
+            dst = r
+            if upper == 1:
+                src = deg - r
+                dst = deg - r
+            i = dst
+            j = b
+            if axis == 1:
+                i = b
+                j = dst
+            out.x[i, j] = wx[src]
+            out.y[i, j] = wy[src]
+            out.z[i, j] = wz[src]
+            out.w[i, j] = ww[src]
+    return out
+
+
+@wp.func
+def _elevate(net: Net, axis: int):
+    """loader._elevate: degree + 1 along ``axis``, the same surface."""
+    n = net.nu
+    m = net.nv
+    if axis == 1:
+        n = net.nv
+        m = net.nu
+    out = net
+    if axis == 0:
+        out.nu = n + 1
+    else:
+        out.nv = n + 1
+    for b in range(m):
+        for i in range(n + 1):  # reads ``net``, writes ``out``
+            h = wp.vec4d()
+            if i == n:
+                h = _at(net, axis, n - 1, b)
+            elif i == 0:
+                h = _at(net, axis, 0, b)
+            else:
+                a = wp.float64(i) / wp.float64(n)
+                h = a * _at(net, axis, i - 1, b) + (wp.float64(1.0) - a) * _at(net, axis, i, b)
+            r = i
+            c = b
+            if axis == 1:
+                r = b
+                c = i
+            out.x[r, c] = h[0]
+            out.y[r, c] = h[1]
+            out.z[r, c] = h[2]
+            out.w[r, c] = h[3]
+    return out
+
+
+@wp.func
+def _axis(net: Net):
+    """The subdivision direction: the one with the larger flatness (u on ties)."""
+    if _flatness(net, 0) >= _flatness(net, 1):
+        return 0
+    return 1
+
+
+@wp.func
+def _node(root: Net, rect: wp.vec4d, path: int, depth: int):
+    """The sub-patch at ``path`` (one bit per level, 1 = upper half, first level in the highest bit)
+    and its parameter rectangle, by repeating bezier_subpatches's splits from the span's patch."""
+    net = root
+    r = rect
+    for level in range(depth):
+        upper = (path >> (depth - 1 - level)) & 1
+        ax = _axis(net)
+        net = _half(net, ax, upper)
+        if ax == 0:
+            mid = wp.float64(0.5) * (r[0] + r[1])
+            if upper == 0:
+                r = wp.vec4d(r[0], mid, r[2], r[3])
+            else:
+                r = wp.vec4d(mid, r[1], r[2], r[3])
+        else:
+            mid = wp.float64(0.5) * (r[2] + r[3])
+            if upper == 0:
+                r = wp.vec4d(r[0], r[1], r[2], mid)
+            else:
+                r = wp.vec4d(r[0], r[1], mid, r[3])
+    return net, r
+
+
+@wp.func
+def _piece(leaf: Net, rect: wp.vec4d, axis: int, count: int, k: int):
+    """Piece k of split_elongated's ``count`` halvings of ``leaf`` along ``axis``."""
+    net = leaf
+    r = rect
+    for level in range(count):
+        upper = (k >> (count - 1 - level)) & 1
+        net = _half(net, axis, upper)
+        if axis == 0:
+            mid = wp.float64(0.5) * (r[0] + r[1])
+            if upper == 0:
+                r = wp.vec4d(r[0], mid, r[2], r[3])
+            else:
+                r = wp.vec4d(mid, r[1], r[2], r[3])
+        else:
+            mid = wp.float64(0.5) * (r[2] + r[3])
+            if upper == 0:
+                r = wp.vec4d(r[0], r[1], r[2], mid)
+            else:
+                r = wp.vec4d(r[0], r[1], mid, r[3])
+    return net, r
+
+
+@wp.func
+def _halvings(leaf: Net, max_aspect: wp.float64, splits: int):
+    """split_elongated's count and direction for ``leaf`` (0 halvings when not elongated)."""
+    ls = _extent(leaf, 0)
+    lt = _extent(leaf, 1)
+    short = wp.min(ls, lt)
+    long = wp.max(ls, lt)
+    axis = 0
+    if ls < lt:
+        axis = 1
+    count = int(0)
+    if splits > 0 and short > wp.float64(0.0) and long > max_aspect * short:
+        count = wp.min(splits, int(wp.ceil(wp.log2(long / (max_aspect * short)))))
+    return count, axis
+
+
+@wp.kernel
+def bezier_pieces(
+    span_surface: wp.array(dtype=wp.int32),
+    span_knots: wp.array(dtype=wp.vec2i),
+    span_face: wp.array(dtype=wp.int32),
+    face_range: wp.array(dtype=wp.vec4d),
+    face_trimmed: wp.array(dtype=wp.int32),
+    counts: wp.array2d(dtype=wp.int32),
+    orders: wp.array2d(dtype=wp.int32),
+    uk_off: wp.array(dtype=wp.int32),
+    vk_off: wp.array(dtype=wp.int32),
+    cv_off: wp.array(dtype=wp.int32),
+    uknots: wp.array(dtype=wp.float64),
+    vknots: wp.array(dtype=wp.float64),
+    points: wp.array(dtype=wp.vec3d),
+    weights: wp.array(dtype=wp.float64),
+    tol: wp.float64,
+    max_depth: int,
+    max_aspect: wp.float64,
+    splits: int,
+    diag: wp.float64,
+    fill: int,
+    piece_count: wp.array(dtype=wp.int32),
+    cv_count: wp.array(dtype=wp.int32),
+    piece_off: wp.array(dtype=wp.int32),
+    cv_base: wp.array(dtype=wp.int32),
+    rect_out: wp.array(dtype=wp.vec4d),
+    degree_out: wp.array(dtype=wp.vec2i),
+    bounds_out: wp.array(dtype=wp.vec3d),
+    tol_out: wp.array(dtype=wp.float64),
+    cv_out: wp.array(dtype=wp.vec4d),
+    error_out: wp.array(dtype=wp.int32),
+):
+    """The primitives of one Bezier span of a NURBS face, as load_brep_prim makes them: flatness
+    subdivision (depth first, upper halves first), split_elongated on trimmed faces, pieces outside
+    the face's range dropped, bicubic elevation of degree <= 3, bounds and tolerance. Two passes:
+    ``fill`` 0 counts pieces and control points; 1 writes them at the scanned offsets."""
+    t = wp.tid()
+    s = span_surface[t]
+    sk = span_knots[t]
+    f = span_face[t]
+    root = _span_net(s, sk[0], sk[1], counts, orders, uk_off, vk_off, cv_off, uknots, vknots, points, weights)
+    rect = wp.vec4d(
+        uknots[uk_off[s] + sk[0]],
+        uknots[uk_off[s] + sk[0] + 1],
+        vknots[vk_off[s] + sk[1]],
+        vknots[vk_off[s] + sk[1] + 1],
+    )
+    urng = face_range[f]
+    pieces = int(0)
+    cvs = int(0)
+    out = int(0)
+    cv_at = int(0)
+    if fill == 1:
+        out = piece_off[t]
+        cv_at = cv_base[t]
+    # Depth-first over (path, depth) pairs; the stack holds pending lower halves.
+    stack_path = _vec16i()
+    stack_depth = _vec16i()
+    top = int(1)
+    while top > 0:
+        top -= 1
+        path = stack_path[top]
+        depth = stack_depth[top]
+        net, r = _node(root, rect, path, depth)
+        du = _flatness(net, 0)
+        dv = _flatness(net, 1)
+        if depth < max_depth and wp.max(du, dv) > tol:
+            # bezier_subpatches pushes the lower half, then the upper; the upper pops first.
+            stack_path[top] = path << 1
+            stack_depth[top] = depth + 1
+            stack_path[top + 1] = (path << 1) | 1
+            stack_depth[top + 1] = depth + 1
+            top += 2
+            continue
+        count = int(0)
+        axis = int(0)
+        if face_trimmed[f] != 0:
+            count, axis = _halvings(net, max_aspect, splits)
+        for k in range(1 << count):
+            piece, pr = _piece(net, r, axis, count, k)
+            if pr[1] < urng[0] or pr[0] > urng[1] or pr[3] < urng[2] or pr[2] > urng[3]:
+                continue
+            if piece.nu <= 4 and piece.nv <= 4:
+                while piece.nu < 4:
+                    piece = _elevate(piece, 0)
+                while piece.nv < 4:
+                    piece = _elevate(piece, 1)
+            if fill == 1:
+                lo = wp.vec3d(wp.float64(1.0e300))
+                hi = wp.vec3d(wp.float64(-1.0e300))
+                for i in range(piece.nu):
+                    for j in range(piece.nv):
+                        h = _get(piece, i, j)
+                        if h[3] <= wp.float64(0.0):
+                            error_out[0] = 1
+                        cv_out[cv_at + i * piece.nv + j] = h
+                        e = _euclid(piece, i, j)
+                        lo = wp.min(lo, e)
+                        hi = wp.max(hi, e)
+                pad = wp.float64(1.0e-6) * diag
+                bounds_out[2 * out] = lo - wp.vec3d(pad)
+                bounds_out[2 * out + 1] = hi + wp.vec3d(pad)
+                rect_out[out] = pr
+                degree_out[out] = wp.vec2i(piece.nu - 1, piece.nv - 1)
+                tol_out[out] = wp.float64(1.0e-5) * wp.length(hi - lo) + wp.float64(1.0e-7) * diag
+                out += 1
+                cv_at += piece.nu * piece.nv
+            pieces += 1
+            cvs += piece.nu * piece.nv
+    if fill == 0:
+        piece_count[t] = pieces
+        cv_count[t] = cvs
+
+
 def array(values, dtype, device="cpu"):
     return wp.array(np.ascontiguousarray(values), dtype=dtype, device=device)

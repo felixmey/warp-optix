@@ -1088,6 +1088,127 @@ def _analytic_bounds(kinds, surfaces, faces, face_range, n: int = 24) -> dict:
     return dict(zip(analytic, zip(lo.numpy(), hi.numpy(), strict=True), strict=True))
 
 
+def _nurbs_pieces(
+    faces,
+    nurbs_index,
+    face_range,
+    face_flags,
+    counts,
+    uo,
+    vo,
+    uk_off,
+    vk_off,
+    cv_off,
+    uk,
+    vk,
+    cvs,
+    w,
+    tol,
+    max_depth,
+    diag,
+):
+    """The primitives of NURBS ``faces`` (bezier_subpatches, split_elongated on trimmed faces, range
+    culling, to_bicubic, bounds and tolerance) in a kernel launch per pass, one thread per Bezier span;
+    None without Warp or for orders beyond the kernels. Returns per face (first, end) into the records
+    and the records: rect (N, 4), degree (N, 2), bounds (N, 6), tol (N,), cv offset (N,), cvs (C, 4)."""
+    kernels = _kernels()
+    index = nurbs_index[faces]
+    if kernels is None or not len(faces) or max(uo[index].max(), vo[index].max()) > kernels.MAX_ORDER:
+        return None
+    import warp as wp  # noqa: PLC0415
+
+    span_surface, span_knots, span_face = [], [], []
+    for f, i in zip(faces, index, strict=True):
+        ku, kv = int(uo[i]), int(vo[i])
+        nu, nv = int(counts[i, 0]), int(counts[i, 1])
+        ukn, vkn = uk[uk_off[i] : uk_off[i + 1]], vk[vk_off[i] : vk_off[i + 1]]
+        su = np.flatnonzero(ukn[ku - 1 : nu] < ukn[ku : nu + 1]) + ku - 1
+        sv = np.flatnonzero(vkn[kv - 1 : nv] < vkn[kv : nv + 1]) + kv - 1
+        grid = np.stack(np.meshgrid(su, sv, indexing="ij"), -1).reshape(-1, 2)
+        span_knots.append(grid)
+        span_surface.append(np.full(len(grid), i))
+        span_face.append(np.full(len(grid), f))
+    span_knots = np.concatenate(span_knots).astype(np.int32)
+    span_surface = np.concatenate(span_surface).astype(np.int32)
+    span_face = np.concatenate(span_face).astype(np.int32)
+    spans = len(span_face)
+    a = kernels.array
+    common = [
+        a(span_surface, wp.int32),
+        a(span_knots, wp.vec2i),
+        a(span_face, wp.int32),
+        a(np.asarray(face_range, np.float64), wp.vec4d),
+        a(((np.asarray(face_flags) & FLAG_TRIMMED) != 0).astype(np.int32), wp.int32),
+        a(counts.astype(np.int32), wp.int32),
+        a(np.stack([uo, vo], 1).astype(np.int32), wp.int32),
+        a(uk_off[:-1].astype(np.int32), wp.int32),
+        a(vk_off[:-1].astype(np.int32), wp.int32),
+        a(cv_off[:-1].astype(np.int32), wp.int32),
+        a(uk, wp.float64),
+        a(vk, wp.float64),
+        a(cvs, wp.vec3d),
+        a(w, wp.float64),
+        float(tol),
+        int(max_depth),
+        float(MAX_TRIMMED_ASPECT),
+        int(ELONGATED_SPLITS),
+        float(diag),
+    ]
+    piece_count = wp.zeros(spans, dtype=wp.int32, device="cpu")
+    cv_count = wp.zeros(spans, dtype=wp.int32, device="cpu")
+    error = wp.zeros(1, dtype=wp.int32, device="cpu")
+    empty = [wp.empty(1, dtype=t, device="cpu") for t in (wp.vec4d, wp.vec2i, wp.vec3d, wp.float64, wp.vec4d)]
+    wp.launch(
+        kernels.bezier_pieces,
+        spans,
+        [*common, 0, piece_count, cv_count, piece_count, cv_count, *empty, error],
+        device="cpu",
+    )
+    pc, cc = piece_count.numpy().astype(np.int64), cv_count.numpy().astype(np.int64)
+    n, c = int(pc.sum()), int(cc.sum())
+    rect = wp.empty(max(n, 1), dtype=wp.vec4d, device="cpu")
+    degree = wp.empty(max(n, 1), dtype=wp.vec2i, device="cpu")
+    bounds = wp.empty(max(2 * n, 1), dtype=wp.vec3d, device="cpu")
+    tols = wp.empty(max(n, 1), dtype=wp.float64, device="cpu")
+    out_cvs = wp.empty(max(c, 1), dtype=wp.vec4d, device="cpu")
+    wp.launch(
+        kernels.bezier_pieces,
+        spans,
+        [
+            *common,
+            1,
+            piece_count,
+            cv_count,
+            a((np.cumsum(pc) - pc).astype(np.int32), wp.int32),
+            a((np.cumsum(cc) - cc).astype(np.int32), wp.int32),
+            rect,
+            degree,
+            bounds,
+            tols,
+            out_cvs,
+            error,
+        ],
+        device="cpu",
+    )
+    if error.numpy()[0]:
+        raise ValueError("non-positive NURBS weights break the convex-hull bounds")
+    deg = degree.numpy()[:n]
+    sizes = (deg[:, 0] + 1) * (deg[:, 1] + 1)
+    per_face = np.bincount(np.searchsorted(np.asarray(faces), span_face), weights=pc, minlength=len(faces)).astype(
+        np.int64
+    )
+    ends = np.cumsum(per_face)
+    return (
+        dict(zip([int(f) for f in faces], zip((ends - per_face).tolist(), ends.tolist()), strict=True)),
+        rect.numpy()[:n],
+        deg,
+        bounds.numpy()[: 2 * n].reshape(n, 6),
+        tols.numpy()[:n],
+        np.cumsum(sizes) - sizes,
+        out_cvs.numpy()[:c],
+    )
+
+
 def load_brep_prim(
     prim,
     world: np.ndarray,
@@ -1352,6 +1473,32 @@ def load_brep_prim(
     prim_kind, prim_face, prim_bounds, prim_cv, prim_degree, prim_uv, prim_tol, cvs = [], [], [], [], [], [], [], []
     ncv = 0
     culled_patches = 0
+    nurbs_faces = (
+        owned_faces[np.asarray(kinds, dtype=np.int64)[owned_faces] == NURBS] if len(owned_faces) else owned_faces
+    )
+    pieces_gpu = (
+        _nurbs_pieces(
+            nurbs_faces,
+            nurbs_index,
+            face_range,
+            face_flags,
+            nurbs_counts,
+            n_uo,
+            n_vo,
+            uk_off,
+            vk_off,
+            cv_off,
+            n_uk,
+            n_vk,
+            n_cvs,
+            n_w,
+            flat_tol * diag,
+            max_depth,
+            diag,
+        )
+        if len(nurbs_faces)
+        else None
+    )
     for f in owned:
         surface = surfaces[f]
         if surface.kind != NURBS:
@@ -1369,6 +1516,24 @@ def load_brep_prim(
             prim_degree.append((0, 0))
             prim_uv.append(face_range[f])
             prim_tol.append(0.0)
+            continue
+        if pieces_gpu is not None:
+            ranges, rects, degrees, boxes, tols, cv_first, all_cvs = pieces_gpu
+            for j in range(*ranges[f]):
+                rect = tuple(rects[j])
+                if f in patch_trims and _patch_outside_trim(rect, *patch_trims[f]):
+                    culled_patches += 1
+                    continue
+                size = (int(degrees[j, 0]) + 1) * (int(degrees[j, 1]) + 1)
+                prim_kind.append(NURBS)
+                prim_face.append(f)
+                prim_bounds.append(boxes[j])
+                prim_cv.append(ncv)
+                prim_degree.append((int(degrees[j, 0]), int(degrees[j, 1])))
+                prim_uv.append(rects[j])
+                prim_tol.append(float(tols[j]))
+                cvs.append(all_cvs[cv_first[j] : cv_first[j] + size])
+                ncv += size
             continue
         urng = face_range[f]
         pieces = bezier_subpatches(surface.nurbs, flat_tol * diag, max_depth)

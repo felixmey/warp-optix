@@ -791,6 +791,79 @@ def test_parallel_load_matches_in_process_load(tmp_path, monkeypatch):
                 np.testing.assert_array_equal(u, v, err_msg=f.name)
 
 
+def _write_nurbs_faces(path, surfaces):
+    """One BrepArray with a trimmed NURBS face per (uorder, vorder, uknots, vknots, cvs (nu, nv, 3),
+    weights (nu, nv)) in ``surfaces``; trims come from a monkeypatched _face_loops_uv."""
+    stage = Usd.Stage.CreateNew(str(path))
+    prim = stage.DefinePrim("/Faces", "BrepArray")
+    t = Sdf.ValueTypeNames
+
+    def attr(name, type_name, value):
+        prim.CreateAttribute(name, type_name, custom=False, variability=Sdf.VariabilityUniform).Set(value)
+
+    n = len(surfaces)
+    points = np.concatenate([np.asarray(s[4]).reshape(-1, 3) for s in surfaces])
+    attr("brep:extent", t.Double3Array, [Gf.Vec3d(*points.min(0)), Gf.Vec3d(*points.max(0))])
+    attr("brep:regionCount", t.UIntArray, [1])
+    attr("region:type", t.TokenArray, ["voidRegion"])
+    attr("region:shellCount", t.UIntArray, [1])
+    attr("shell:faceuseCount", t.UIntArray, [n])
+    attr("faceuse:faceIndex", t.UIntArray, list(range(n)))
+    attr("faceuse:orientationType", t.TokenArray, ["same"] * n)
+    attr("face:surfaceType", t.TokenArray, ["BrepSurfaceNurbAPI"] * n)
+    attr("face:trimType", t.TokenArray, ["general"] * n)
+    attr("face:loopCount", t.UIntArray, [0] * n)
+    ranges = []
+    for s in surfaces:
+        (ku, kv, uk, vk) = s[:4]
+        nu, nv = len(uk) - ku, len(vk) - kv
+        ranges += [Gf.Vec2d(uk[ku - 1], vk[kv - 1]), Gf.Vec2d(uk[nu], vk[nv])]
+    attr("face:range", t.Double2Array, ranges)
+    attr("brep:surface:nurb:controlVertices", t.Point3dArray, [Gf.Vec3d(*map(float, p)) for p in points])
+    attr("brep:surface:nurb:weights", t.DoubleArray, np.concatenate([np.ravel(s[5]) for s in surfaces]).tolist())
+    attr("brep:surface:nurb:uVertexCount", t.UIntArray, [len(s[2]) - s[0] for s in surfaces])
+    attr("brep:surface:nurb:vVertexCount", t.UIntArray, [len(s[3]) - s[1] for s in surfaces])
+    attr("brep:surface:nurb:uOrder", t.UIntArray, [s[0] for s in surfaces])
+    attr("brep:surface:nurb:vOrder", t.UIntArray, [s[1] for s in surfaces])
+    attr("brep:surface:nurb:uKnots", t.DoubleArray, np.concatenate([s[2] for s in surfaces]).tolist())
+    attr("brep:surface:nurb:vKnots", t.DoubleArray, np.concatenate([s[3] for s in surfaces]).tolist())
+    stage.GetRootLayer().Save()
+    return stage
+
+
+def test_nurbs_primitive_kernels_match_the_numpy_loader(tmp_path, monkeypatch):
+    """Bezier spans, flatness subdivision, the elongated split and bicubic elevation in Warp kernels
+    give the NumPy loader's primitives: same patches in the same order, control points to rounding."""
+    rng = np.random.default_rng(21)
+    surfaces = []
+    for ku, kv, nu, nv, length in ((4, 4, 7, 5, 1.0), (3, 6, 5, 6, 1.0), (2, 3, 4, 6, 1.0), (4, 2, 9, 2, 30.0)):
+
+        def knots(order, count):
+            inner = np.sort(rng.uniform(0.0, 1.0, count - order))
+            if len(inner) > 1:
+                inner[1] = inner[0]  # a repeated knot
+            return np.concatenate([np.zeros(order), inner, np.ones(order)])
+
+        u, v = np.meshgrid(np.linspace(0, length, nu), np.linspace(0, 1, nv), indexing="ij")
+        cvs = np.stack([u, v, rng.uniform(-0.3, 0.3, (nu, nv))], -1)
+        surfaces.append((ku, kv, knots(ku, nu), knots(kv, nv), cvs, rng.uniform(0.6, 1.6, (nu, nv))))
+    stage = _write_nurbs_faces(tmp_path / "faces.usda", surfaces)
+    ring = np.array([[0.1, 0.1], [0.5, 0.1], [0.9, 0.1], [0.9, 0.5], [0.9, 0.9], [0.5, 0.9], [0.1, 0.9]])
+    monkeypatch.setattr(loader, "_face_loops_uv", lambda *args: ([ring], []))
+    prim = stage.GetPrimAtPath("/Faces")
+    fast = loader.load_brep_prim(prim, np.eye(4))
+    monkeypatch.setattr(loader, "_kernels", lambda: None)
+    reference = loader.load_brep_prim(prim, np.eye(4))
+    assert len(reference.prim_kind) > 4 * len(surfaces)  # subdivided and split
+    np.testing.assert_array_equal(fast.prim_face, reference.prim_face)
+    np.testing.assert_array_equal(fast.prim_degree, reference.prim_degree)
+    np.testing.assert_array_equal(fast.prim_cv, reference.prim_cv)
+    np.testing.assert_allclose(fast.prim_uv, reference.prim_uv, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(fast.cvs, reference.cvs, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(fast.prim_bounds, reference.prim_bounds, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(fast.prim_tol, reference.prim_tol, rtol=1e-9)
+
+
 def test_tori_get_their_own_intersection_program():
     from warp_optix._src.pathtracing.scene import brep_sbt_indices  # noqa: PLC0415
 
