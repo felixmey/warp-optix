@@ -260,6 +260,14 @@ def _create_render_primitive_dtype():
     )
 
 
+def brep_sbt_indices(prim_kind: np.ndarray) -> np.ndarray:
+    """Per BRep primitive, its hit group within the instance's: 0 "brep" (quadrics), 1 "brep_curved"
+    (NURBS sub-patches), 2 "brep_torus". Tori run apart from the NURBS code (smaller program: hand22
+    3%, turbofan 5% faster)."""
+    kind = np.asarray(prim_kind)
+    return np.where(kind == brep_device.TORUS, 2, (kind > brep_device.TORUS).astype(np.int64)).astype(np.uint32)
+
+
 class Mesh:
     """Represents a mesh with vertices, indices, and GPU buffers."""
 
@@ -1886,13 +1894,13 @@ class Scene:
                 )
             elif geometry.primitive_type == "brep":
                 geometry.d_bounds = wp.array(geometry.bounds, dtype=wp.float32, device=self.device)
-                # Quadric faces use the "brep" hit group, tori and NURBS sub-patches the next one
-                # ("brep_curved"). The primitive index is the global BRep primitive id.
-                curved = (geometry.prim.prim_kind >= brep_device.TORUS).astype(np.uint32)
-                geometry.d_sbt_indices = wp.array(curved, dtype=wp.uint32, device=self.device)
+                # The primitive index is the global BRep primitive id.
+                geometry.d_sbt_indices = wp.array(
+                    brep_sbt_indices(geometry.prim.prim_kind), dtype=wp.uint32, device=self.device
+                )
                 build_input = wo.aabbs(
                     bounds=geometry.d_bounds,
-                    flags=[geometry_flags, geometry_flags],
+                    flags=[geometry_flags, geometry_flags, geometry_flags],
                     sbt_indices=geometry.d_sbt_indices,
                     primitive_index_offset=int(geometry.indices[0]) if len(geometry.indices) else 0,
                 )

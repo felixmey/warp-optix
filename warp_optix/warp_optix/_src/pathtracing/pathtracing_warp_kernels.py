@@ -4527,6 +4527,26 @@ def _make_brep_programs(debug_views: bool) -> dict:
             wp.optix_get_object_ray_direction(),
         )
 
+    @wo.kernel(kind=wo.ProgramKind.INTERSECTION)
+    @wp.kernel(module="unique")
+    def brep_torus_intersection(params: PathtraceLaunchParams):
+        """Exact ray/torus-face intersection, apart from the NURBS code of brep_curved_intersection."""
+        if wp.static(debug_views):
+            if (params.flags & FLAGS_SHOW_BREP_BOXES) != wp.uint32(0):
+                brep_device.intersect_box(
+                    params.brep,
+                    int(wp.optix_get_primitive_index()),
+                    wp.optix_get_object_ray_origin(),
+                    wp.optix_get_object_ray_direction(),
+                )
+                return
+        brep_device.intersect_torus(
+            params.brep,
+            int(wp.optix_get_primitive_index()),
+            wp.optix_get_object_ray_origin(),
+            wp.optix_get_object_ray_direction(),
+        )
+
     @wo.kernel(kind=wo.ProgramKind.CLOSEST_HIT)
     @wp.kernel(module="unique")
     def brep_primary_closest_hit(params: PathtraceLaunchParams):
@@ -4622,6 +4642,7 @@ def _make_brep_programs(debug_views: bool) -> dict:
         "intersection": brep_intersection,
         "opaque_intersection": brep_opaque_intersection,
         "curved_intersection": brep_curved_intersection,
+        "torus_intersection": brep_torus_intersection,
         "closest_hit": brep_primary_closest_hit,
         "shell_any_hit": brep_shell_any_hit,
         "shell_generic_any_hit": brep_shell_generic_any_hit,
@@ -4663,9 +4684,12 @@ def _make_sbt(debug_views: bool) -> wo.SbtLayout:
             "brep": _hit_groups(brep["closest_hit"], intersection=brep["intersection"]),
             # Must follow "brep": a BRep primitive's SBT index 1 selects it (tori, NURBS sub-patches).
             "brep_curved": _hit_groups(brep["closest_hit"], intersection=brep["curved_intersection"]),
+            # Must follow "brep_curved": SBT index 2 selects it (tori).
+            "brep_torus": _hit_groups(brep["closest_hit"], intersection=brep["torus_intersection"]),
             "brep_opaque": _hit_groups(brep["closest_hit"], intersection=brep["opaque_intersection"]),
-            # The instance offset selects the pair. GAS indices still distinguish quadrics from curved faces.
+            # The instance offset selects the triple. GAS indices still distinguish quadrics, NURBS and tori.
             "brep_opaque_curved": _hit_groups(brep["closest_hit"], intersection=brep["curved_intersection"]),
+            "brep_opaque_torus": _hit_groups(brep["closest_hit"], intersection=brep["torus_intersection"]),
             "brep_shell": {
                 "primary": wo.HitGroup(brep_shell_closest_hit, brep["shell_any_hit"]),
                 "secondary": wo.HitGroup(secondary_closest_hit, brep["shell_secondary_any_hit"]),

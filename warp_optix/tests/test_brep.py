@@ -633,6 +633,13 @@ def test_trim_cells_kernel_matches_the_numpy_reference(tmp_path, device):
             assert not want.all()  # the trims cull cells
 
 
+def test_tori_get_their_own_intersection_program():
+    from warp_optix._src.pathtracing.scene import brep_sbt_indices  # noqa: PLC0415
+
+    kinds = [loader.PLANE, loader.CYLINDER, loader.CONE, loader.SPHERE, loader.TORUS, loader.NURBS]
+    np.testing.assert_array_equal(brep_sbt_indices(np.array(kinds)), [0, 0, 0, 0, 2, 1])
+
+
 @pytest.mark.gpu
 @pytest.mark.render
 def test_path_traced_plate_shows_its_hole(tmp_path):
