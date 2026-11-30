@@ -483,6 +483,9 @@ class BrepPrim:
     cvs: np.ndarray  # (C, 4) homogeneous
     surfaces: list = field(default_factory=list)
     stats: dict = field(default_factory=dict)
+    # Trim chords the slab test drops (no a-extent, no bulge: no vertical ray crosses them), as
+    # (face, a, lowest c, highest c) in the faces' (a, c) coordinates: cell classification needs them.
+    trim_verticals: np.ndarray = field(default_factory=lambda: np.zeros((0, 4)))
     # Trim cell grids (trim_grid.build_trim_grids), built on first use and cached here.
     trim_grids: tuple | None = field(default=None, repr=False, compare=False)
 
@@ -722,7 +725,8 @@ def _build_trim(polys_closed, polys_open, face_rng, period, swap: bool, num_slab
                     segs.append(base + np.array([su, sv, su, sv]))
                     bulges.append(bulge)
     if not segs:
-        return np.zeros((0, 4)), np.zeros(0), np.zeros(num_slabs + 1, np.int64), np.zeros(0, np.int64), (0.0, 0.0)
+        empty = (np.zeros((0, 4)), np.zeros(0), np.zeros(num_slabs + 1, np.int64), np.zeros(0, np.int64), (0.0, 0.0))
+        return (*empty, np.zeros((0, 3)))
     segs = np.concatenate(segs)
     bulges = np.concatenate(bulges)
     if swap:
@@ -735,7 +739,12 @@ def _build_trim(polys_closed, polys_open, face_rng, period, swap: bool, num_slab
     reach = np.abs(bulges)  # the arc reaches this far beyond its chord
     a = np.minimum(segs[:, 0], segs[:, 2]) - reach
     b = np.maximum(segs[:, 0], segs[:, 2]) + reach
-    keep = (b >= lo - 1e-9 * width) & (a <= hi + 1e-9 * width) & (b > a)
+    in_range = (b >= lo - 1e-9 * width) & (a <= hi + 1e-9 * width)
+    keep = in_range & (b > a)
+    vertical = segs[in_range & ~(b > a)]
+    verticals = np.stack(
+        [vertical[:, 0], np.minimum(vertical[:, 1], vertical[:, 3]), np.maximum(vertical[:, 1], vertical[:, 3])], 1
+    )
     segs, bulges = segs[keep], bulges[keep]
     a, b = a[keep], b[keep]
     first = np.clip(np.floor((a - lo) / width * num_slabs).astype(np.int64), 0, num_slabs - 1)
@@ -747,7 +756,7 @@ def _build_trim(polys_closed, polys_open, face_rng, period, swap: bool, num_slab
     slab_ids = np.repeat(first, counts) + within
     order = np.argsort(slab_ids, kind="stable")
     starts = np.searchsorted(slab_ids[order], np.arange(num_slabs + 1))
-    return segs, bulges, starts, segment_ids[order], (lo, num_slabs / width)
+    return segs, bulges, starts, segment_ids[order], (lo, num_slabs / width), verticals
 
 
 def _patch_outside_trim(rect, segments, bulges, swap=False) -> bool:
@@ -973,6 +982,7 @@ def load_brep_prim(
     patch_trims = {}
     owned = range(*faces) if faces is not None else range(nfaces)
     plane_outlines = {}
+    all_verticals = []
     face_flags[flip] |= FLAG_FLIP
     face_flags[solid_sides == 1] |= FLAG_SOLID
     if _solids_closed(kinds, solid_sides == 1, loop_off, eu_off, eu_edge):
@@ -993,9 +1003,13 @@ def load_brep_prim(
         open_in_v = any(np.ptp(p[:, 1]) > 0.5 * period[1] for p in open_) if period[1] else False
         open_in_u = any(np.ptp(p[:, 0]) > 0.5 * period[0] for p in open_) if period[0] else False
         swap = open_in_v and not open_in_u
-        segs, bulges, starts, members, (lo, scale) = _build_trim(closed, open_, face_range[f], period, swap, num_slabs)
+        segs, bulges, starts, members, (lo, scale), verticals = _build_trim(
+            closed, open_, face_range[f], period, swap, num_slabs
+        )
         if not len(segs) or _trims_range(segs, bulges, face_range[f], swap):
             continue
+        if len(verticals):
+            all_verticals.append(np.concatenate([np.full((len(verticals), 1), float(f)), verticals], 1))
         face_flags[f] |= FLAG_TRIMMED | (FLAG_SWAP if swap else 0)
         if surface.kind == PLANE:
             # A plane maps its trim loops linearly: their box is the face's, far tighter than the
@@ -1091,6 +1105,7 @@ def load_brep_prim(
         slab_segments=np.concatenate(slab_segments).astype(np.int32) if slab_segments else np.zeros(0, np.int32),
         segments=(np.concatenate(all_segments) if all_segments else np.zeros((0, 4))).astype(np.float32),
         segment_bulge=(np.concatenate(all_bulges) if all_bulges else np.zeros(0)).astype(np.float32),
+        trim_verticals=np.concatenate(all_verticals) if all_verticals else np.zeros((0, 4)),
         prim_kind=np.asarray(prim_kind, dtype=np.int32),
         prim_face=np.asarray(prim_face, dtype=np.int32),
         prim_bounds=np.asarray(prim_bounds),
@@ -1158,6 +1173,7 @@ def _merge_partials(parts: list[BrepPrim]) -> BrepPrim:
         slab_segments=np.concatenate(slab_segments).astype(np.int32),
         segments=np.concatenate(segments),
         segment_bulge=np.concatenate(bulges),
+        trim_verticals=np.concatenate([p.trim_verticals for p in parts]),
         cvs=np.concatenate(cvs),
         stats=stats,
         **{k: np.concatenate(v) for k, v in columns.items()},

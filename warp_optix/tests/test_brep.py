@@ -585,16 +585,10 @@ def _reference_trim_cells(prim, face, rect, n):
     lo = np.minimum(na * a0, na * a1) + np.minimum(nc * c0, nc * c1) - off
     hi = np.maximum(na * a0, na * a1) + np.maximum(nc * c0, nc * c1) - off
     touched = (boxes & (lo <= r) & (hi >= -r)).any(-1)
-    ends_a = np.concatenate([sa0, sa1])
-    ends_c = np.concatenate([sc0, sc1])
-    values, group, count = np.unique(ends_a, return_inverse=True, return_counts=True)
-    shared = count >= 2
-    if shared.any():
-        c_lo = np.full(len(values), np.inf)
-        c_hi = np.full(len(values), -np.inf)
-        np.minimum.at(c_lo, group, ends_c)
-        np.maximum.at(c_hi, group, ends_c)
-        va, vlo, vhi = values[shared], c_lo[shared], c_hi[shared]
+    vert = np.asarray(prim.trim_verticals, np.float64).reshape(-1, 4)
+    vert = vert[vert[:, 0] == face]
+    if len(vert):
+        va, vlo, vhi = vert[:, 1], vert[:, 2], vert[:, 3]
         touched |= ((a0 <= va) & (va <= a1) & (c0 <= vhi) & (vlo <= c1)).any(-1)
     ca = 0.5 * (edges_a[:-1] + edges_a[1:])[:, None, None]
     cc = 0.5 * (edges_c[:-1] + edges_c[1:])[None, :, None]
@@ -648,6 +642,60 @@ def test_trimmed_plane_bounds_follow_the_trim_not_the_rotated_range(tmp_path):
     np.testing.assert_allclose(lo[:2], [-1.0, -1.0], atol=1e-4)
     np.testing.assert_allclose(hi[:2], [1.0, 1.0], atol=1e-4)
     assert lo[0] <= -1.0 and hi[0] >= 1.0 and lo[1] <= -1.0 and hi[1] >= 1.0  # still encloses the face
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_trim_cells_drop_the_hole_between_edges_sampled_at_the_same_a(tmp_path, device):
+    """The plate's top and bottom edges are sampled at the same a values; that must not read as a
+    vertical chord joining them (which kept every cell): the cells inside the hole are dropped."""
+    from warp_optix._src.brep import proxy  # noqa: PLC0415
+
+    if device == "cuda" and not wp.is_cuda_available():
+        pytest.skip("no CUDA device")
+    _write_holed_plate(tmp_path / "plate.usda")
+    stage = Usd.Stage.Open(str(tmp_path / "plate.usda"))
+    plate = loader.load_brep_prim(stage.GetPrimAtPath("/Plate"), np.eye(4))
+    assert len(plate.trim_verticals)  # the hole's and the square's edges along c
+    keep = proxy._trim_cells_batch(plate, np.zeros(1, np.int64), plate.face_range[:1], 10, device)[0]
+    assert not keep[4:6, 4:6].any()  # inside the hole [-0.4, 0.4]^2 (cells 3 and 6 touch its edges)
+    assert keep[3:7, 3:7].sum() == 12
+    assert keep[0].all() and keep[:, 0].all()  # cells on the outer edges
+
+
+def test_trimmed_nurbs_shells_drop_cells_outside_the_trim(tmp_path, monkeypatch):
+    """NURBS shells on a trimmed face skip the cells the trim leaves outside, and every point of
+    the face inside the trim still lies in a kept cell."""
+    from warp_optix._src.brep import proxy  # noqa: PLC0415
+
+    path = tmp_path / "trimmed_dome.usda"
+    _write_nurbs_dome(path)
+    stage = Usd.Stage.Open(str(path))
+    stage.GetPrimAtPath("/Dome").GetAttribute("face:trimType").Set(["general"])
+    stage.GetRootLayer().Save()
+    # A diamond: cuts every cell row diagonally (vertices interleaved with chord midpoints).
+    ring = np.array(
+        [[0.5, 0.05], [0.725, 0.275], [0.95, 0.5], [0.725, 0.725], [0.5, 0.95], [0.275, 0.725], [0.05, 0.5]]
+    )
+    monkeypatch.setattr(loader, "_face_loops_uv", lambda *args: ([ring], []))
+    (prim,) = loader.load_stage(str(path))
+    shells = proxy.build_proxy(prim)
+    g2 = proxy.GRID * proxy.GRID
+    full = len(shells.patches) * len(proxy.SHELL_TRIANGLES)
+    assert 0 < len(shells.indices) < full
+    np.testing.assert_array_equal(
+        shells.indices, proxy.SHELL_ALL_TRIANGLES[shells.tri_local] + (2 * proxy.NODES * shells.tri_shell)[:, None]
+    )
+    rng = np.random.default_rng(3)
+    cells = proxy.GRID / (1.0 + 2.0 * proxy.MARGIN)
+    for k, p in enumerate(shells.patches):
+        mine = shells.tri_shell == k
+        kept = set(shells.tri_local[mine & (shells.tri_local < g2)].tolist())
+        u0, u1, v0, v1 = prim.prim_uv[p]
+        s, t = rng.uniform(0.0, 1.0, (2, 400))
+        inside = np.array([_inside(prim, 0, u0 + a * (u1 - u0), v0 + b * (v1 - v0)) for a, b in zip(s, t)])
+        i = np.minimum(((s + proxy.MARGIN) * cells).astype(int), proxy.GRID - 1)
+        j = np.minimum(((t + proxy.MARGIN) * cells).astype(int), proxy.GRID - 1)
+        assert all((ii * proxy.GRID + jj) in kept for ii, jj in zip(i[inside], j[inside]))
 
 
 def test_tori_get_their_own_intersection_program():

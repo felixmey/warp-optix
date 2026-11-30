@@ -127,6 +127,9 @@ class BrepData:
     # encloses (a NURBS sub-patch's prim_uv, or one piece of an analytic face).
     shell_uv: wp.array[wp.vec4]
     tri_shell: wp.array[wp.int32]  # per global shell triangle: its shell (index into shell_uv)
+    # Per global shell triangle of a NURBS patch: its index in proxy.SHELL_ALL_TRIANGLES (shells drop
+    # the cells the trim leaves outside the face, so the index is no longer the position in the shell).
+    tri_local: wp.array[wp.int32]
     # Each primitive's object-space AABB (lo at 2 * prim, hi at 2 * prim + 1), for the debug box view.
     prim_box: wp.array[wp.vec3]
     diagnostic_counts: wp.array2d[wp.uint64]  # per primitive; empty when diagnostics are disabled
@@ -1632,8 +1635,8 @@ def intersect_nurbs(brep: BrepData, prim: int, origin: wp.vec3, direction: wp.ve
 @wp.func
 def proxy_seed(brep: BrepData, local_tri: int, bary: wp.vec2) -> wp.vec2:
     """Patch parameters interpolated at a shell triangle hit (``local_tri``: the triangle's index in
-    its shell geometry)."""
-    corner = 3 * (local_tri % (brep.shell_st.shape[0] // 3))
+    proxy.SHELL_ALL_TRIANGLES, see BrepData.tri_local)."""
+    corner = 3 * local_tri
     return (
         (1.0 - bary[0] - bary[1]) * brep.shell_st[corner]
         + bary[0] * brep.shell_st[corner + 1]
@@ -1642,9 +1645,10 @@ def proxy_seed(brep: BrepData, local_tri: int, bary: wp.vec2) -> wp.vec2:
 
 
 @wp.func
-def proxy_hit_cubic(brep: BrepData, tri: int, local_tri: int, bary: wp.vec2, origin: wp.vec3, direction: wp.vec3):
+def proxy_hit_cubic(brep: BrepData, tri: int, bary: wp.vec2, origin: wp.vec3, direction: wp.vec3):
     """proxy_hit for a bicubic sub-patch's shell (control points evaluated from registers)."""
     prim = brep.proxy_prim[tri]
+    local_tri = brep.tri_local[tri]
     diagnostic_add(brep, prim, 2, 1)
     return proxy_refine(
         brep,
@@ -1658,13 +1662,14 @@ def proxy_hit_cubic(brep: BrepData, tri: int, local_tri: int, bary: wp.vec2, ori
 
 
 @wp.func
-def proxy_hit_bezier(brep: BrepData, tri: int, local_tri: int, bary: wp.vec2, origin: wp.vec3, direction: wp.vec3):
+def proxy_hit_bezier(brep: BrepData, tri: int, bary: wp.vec2, origin: wp.vec3, direction: wp.vec3):
     """proxy_hit for a shell around a sub-patch of any other degree (<= 7; control points streamed).
 
     Renderers trace these shells with their own any-hit programs, so the bicubic programs keep
     their size (OptiX saves a program's registers on every call, and hot code exceeds the i-cache).
     """
     prim = brep.proxy_prim[tri]
+    local_tri = brep.tri_local[tri]
     diagnostic_add(brep, prim, 2, 1)
     patch = Bezier()
     patch.base = brep.prim_cv[prim]
@@ -1675,9 +1680,9 @@ def proxy_hit_bezier(brep: BrepData, tri: int, local_tri: int, bary: wp.vec2, or
 
 
 @wp.func
-def proxy_hit(brep: BrepData, tri: int, local_tri: int, bary: wp.vec2, origin: wp.vec3, direction: wp.vec3):
-    """Exact surface hit for a ray that crossed shell triangle ``tri`` (global index; ``local_tri``:
-    its index in its shell geometry), for a sub-patch of any degree.
+def proxy_hit(brep: BrepData, tri: int, bary: wp.vec2, origin: wp.vec3, direction: wp.vec3):
+    """Exact surface hit for a ray that crossed shell triangle ``tri`` (global index), for a
+    sub-patch of any degree.
 
     Newton starts from the patch parameters interpolated at the triangle hit, then the face's
     range and trim decide. Returns (hit, t, u, v, outward object-space normal, face, whether the
@@ -1694,9 +1699,9 @@ def proxy_hit(brep: BrepData, tri: int, local_tri: int, bary: wp.vec2, origin: w
     keep_searching = bool(False)
     deg = brep.prim_degree[brep.proxy_prim[tri]]
     if deg[0] == 3 and deg[1] == 3:
-        ok, hit_t, u, v, normal, face, keep_searching = proxy_hit_cubic(brep, tri, local_tri, bary, origin, direction)
+        ok, hit_t, u, v, normal, face, keep_searching = proxy_hit_cubic(brep, tri, bary, origin, direction)
     else:
-        ok, hit_t, u, v, normal, face, keep_searching = proxy_hit_bezier(brep, tri, local_tri, bary, origin, direction)
+        ok, hit_t, u, v, normal, face, keep_searching = proxy_hit_bezier(brep, tri, bary, origin, direction)
     return ok, hit_t, u, v, normal, face, keep_searching
 
 
@@ -1722,7 +1727,7 @@ def proxy_refine(
         diagnostic_add(brep, prim, 6, 1)
         diagnostic_add(brep, prim, 13, int(not converged))
         diagnostic_add(brep, prim, 14, int(converged))
-        layer = local_tri % (brep.shell_st.shape[0] // 3)
+        layer = local_tri
         side = wp.where(layer < SHELL_LAYER_TRIANGLES, 1.0, wp.where(layer < 2 * SHELL_LAYER_TRIANGLES, -1.0, 0.0))
         entering = wp.optix_is_front_face_hit()
         root = root_foot(ray, st, point, ds, dt)
@@ -1853,6 +1858,11 @@ def pack(prims, device, proxies=None):
         if proxies is not None:
             cat["proxy_prim"].append(proxies[n].tri_prim + prim_base)
             cat["tri_shell"].append(proxies[n].tri_shell + shell_base)
+            cat["tri_local"].append(
+                proxies[n].tri_local
+                if proxies[n].tri_local is not None
+                else np.zeros(len(proxies[n].tri_prim), np.int32)
+            )
             shell_base += len(proxies[n].shell_uv)
             tri_bases.append(tri_base)
             tri_base += len(proxies[n].tri_prim)

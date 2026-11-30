@@ -77,7 +77,6 @@ def proxy_any_hit(brep: BrepData):
     ok, hit_t, u, v, n, face, keep_searching = bd.proxy_hit(
         brep,
         tri,
-        local,
         wp.optix_get_triangle_barycentrics(),
         wp.optix_get_object_ray_origin(),
         direction,

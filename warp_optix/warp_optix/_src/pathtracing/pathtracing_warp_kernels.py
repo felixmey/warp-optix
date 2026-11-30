@@ -4228,7 +4228,6 @@ def _brep_shell_hit(params: PathtraceLaunchParams):
     return brep_device.proxy_hit_cubic(
         params.brep,
         int(rp.vertex_buffer.position_offset) + primitive_id,
-        primitive_id,
         wp.optix_get_triangle_barycentrics(),
         wp.optix_get_object_ray_origin(),
         wp.optix_get_object_ray_direction(),
@@ -4251,7 +4250,6 @@ def _brep_shell_generic_hit(params: PathtraceLaunchParams):
     return brep_device.proxy_hit_bezier(
         params.brep,
         tri,
-        primitive_id,
         wp.optix_get_triangle_barycentrics(),
         wp.optix_get_object_ray_origin(),
         wp.optix_get_object_ray_direction(),
@@ -4278,8 +4276,10 @@ def _count_shell_callback(params: PathtraceLaunchParams, shadow: bool, skipped: 
         if (params.brep.prims[patch].flags >> brep_device.KIND_SHIFT) == brep_device.NURBS:
             camera = wp.optix_get_ray_visibility_mask() == wp.uint32(1)
             ray = 2 if shadow else (0 if camera else 1)
-            triangles_per_shell = params.brep.shell_st.shape[0] // 3
-            local = int(wp.optix_get_primitive_index()) % triangles_per_shell
+            rp = params.render_primitives[int(params.instance_render_prim_ids[int(wp.optix_get_instance_id())])]
+            local = int(
+                params.brep.tri_local[int(rp.vertex_buffer.position_offset) + int(wp.optix_get_primitive_index())]
+            )
             crossing = 0 if wp.optix_is_front_face_hit() else 1
             if local >= 2 * brep_device.SHELL_LAYER_TRIANGLES:
                 crossing = 2
@@ -4365,7 +4365,7 @@ def _brep_shell_record_facet(params: PathtraceLaunchParams):
     # layer (-1 outer, -2 inner, -3 side wall), uv[0] carries the patch's global BRep primitive.
     rp = params.render_primitives[int(params.instance_render_prim_ids[inst_id])]
     patch = int(params.brep.proxy_prim[int(rp.vertex_buffer.position_offset) + primitive_id])
-    local = primitive_id % (params.brep.shell_st.shape[0] // 3)
+    local = int(params.brep.tri_local[int(rp.vertex_buffer.position_offset) + primitive_id])
     layer = wp.where(
         local < brep_device.SHELL_LAYER_TRIANGLES, 1, wp.where(local < 2 * brep_device.SHELL_LAYER_TRIANGLES, 2, 3)
     )

@@ -11,9 +11,10 @@ tests; an any-hit program then refines the candidate with Newton from the triang
 interpolated patch parameters (an excellent seed) and the face's trim test, and ignores it when
 the ray misses the surface.
 
-Every shell has the same topology and the same patch parameters at its vertices
-(``SHELL_TRIANGLES``, ``SHELL_ST``); only the vertex positions differ, and one kernel computes
-them for all patches.
+Every shell has the same vertex layout and its triangles come from one table (``SHELL_ALL_TRIANGLES``,
+with the patch parameters at their corners in ``SHELL_ST``); one kernel computes the vertices of all
+patches. On trimmed faces, a shell drops the grid cells that the trim leaves entirely outside the
+face and walls off the rest (``_culled_shell``); ``Proxy.tri_local`` maps its triangles to the table.
 """
 
 from __future__ import annotations
@@ -60,27 +61,45 @@ _ANGULAR = {
 }
 
 
-def _shell_topology() -> tuple[np.ndarray, np.ndarray]:
-    """Triangles of one shell over its 2 * NODES vertices (outer layer, then inner, row-major in
-    s), and the patch parameters (s, t) at each triangle corner."""
+def _shell_topology() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Every triangle a shell can use, over its 2 * NODES vertices (outer layer, then inner,
+    row-major in s), the patch parameters (s, t) at each triangle corner, and each grid edge's pair
+    of wall triangles ((NODES, NODES, 2), -1 where the nodes share no edge).
+
+    Order: the outer layer's cells (2 * GRID^2), the inner layer's, the side walls along the four
+    boundary edges, then walls on the interior edges (used only where a trim-culled cell borders a
+    kept one, see _culled_shell). A full shell is the prefix up to the interior walls."""
     m = GRID + 1
     i, j = np.meshgrid(np.arange(GRID), np.arange(GRID), indexing="ij")
     a = (i * m + j).ravel()
     b, c, d = a + m, a + 1, a + m + 1
     cells = np.concatenate([np.stack([a, b, d], 1), np.stack([a, d, c], 1)])
     tris = [cells, cells[:, ::-1] + NODES]
-    # Side walls along the four boundary edges, joining outer vertex k to inner vertex k + NODES.
     k = np.arange(m)
-    for edge in (k * m, k * m + GRID, k, GRID * m + k):
-        k0, k1 = edge[:-1], edge[1:]
+    groups = [np.stack([edge[:-1], edge[1:]], 1) for edge in (k * m, k * m + GRID, k, GRID * m + k)]
+    # Interior edges: along s at t = 1..GRID-1, along t at s = 1..GRID-1.
+    ii, jj = np.meshgrid(np.arange(GRID), np.arange(1, GRID), indexing="ij")
+    groups.append(np.stack([ii * m + jj, (ii + 1) * m + jj], -1).reshape(-1, 2))
+    ii, jj = np.meshgrid(np.arange(1, GRID), np.arange(GRID), indexing="ij")
+    groups.append(np.stack([ii * m + jj, ii * m + jj + 1], -1).reshape(-1, 2))
+    wall = np.full((NODES, NODES, 2), -1, np.int64)
+    count = 2 * len(cells)
+    for g in groups:
+        k0, k1 = g[:, 0], g[:, 1]
+        pair = np.stack([count + np.arange(len(g)), count + len(g) + np.arange(len(g))], 1)
+        wall[k0, k1] = wall[k1, k0] = pair
         tris += [np.stack([k0, k1, k1 + NODES], 1), np.stack([k0, k1 + NODES, k0 + NODES], 1)]
+        count += 2 * len(g)
     tris = np.concatenate(tris)
     node = np.linspace(-MARGIN, 1.0 + MARGIN, m)
     st = np.stack(np.meshgrid(node, node, indexing="ij"), -1).reshape(-1, 2)
-    return tris, np.concatenate([st, st])[tris].astype(np.float32)
+    return tris, np.concatenate([st, st])[tris].astype(np.float32), wall
 
 
-SHELL_TRIANGLES, SHELL_ST = _shell_topology()
+SHELL_ALL_TRIANGLES, SHELL_ST, _WALL = _shell_topology()
+# The full shell: both layers and the boundary walls (no interior walls).
+FULL_SHELL = 4 * GRID * GRID + 8 * GRID
+SHELL_TRIANGLES = SHELL_ALL_TRIANGLES[:FULL_SHELL]
 assert SHELL_LAYER_TRIANGLES == 2 * GRID * GRID  # proxy_hit tells the layers apart by triangle index
 
 
@@ -248,6 +267,9 @@ class Proxy:
     patches: np.ndarray  # (P,) int32: local primitive indices that have shells (unique)
     shell_uv: np.ndarray = None  # (S, 4) float32: face parameter rectangle of each shell
     tri_shell: np.ndarray = None  # (T,) int32: each triangle's shell (index into shell_uv)
+    # (T,) int32: each NURBS shell triangle's index in SHELL_ALL_TRIANGLES (its layer and corner
+    # parameters, SHELL_ST); 0 for analytic shells, whose any-hit does not read it.
+    tri_local: np.ndarray = None
 
 
 def empty_proxy() -> Proxy:
@@ -257,6 +279,7 @@ def empty_proxy() -> Proxy:
         np.zeros(0, np.int32),
         np.zeros(0, np.int32),
         np.zeros((0, 4), np.float32),
+        np.zeros(0, np.int32),
         np.zeros(0, np.int32),
     )
 
@@ -312,6 +335,38 @@ def _culled_topology(keep: np.ndarray) -> np.ndarray:
         k0, k1 = k0[open_], k1[open_]
         tris += [np.stack([k0, k1, k1 + nodes], 1), np.stack([k0, k1 + nodes, k0 + nodes], 1)]
     return np.concatenate(tris)
+
+
+def _culled_shell(keep: np.ndarray) -> np.ndarray:
+    """Indices into SHELL_ALL_TRIANGLES of a GRID x GRID shell over the cells ``keep`` (GRID, GRID)
+    marks (as _culled_topology): both layers of each kept cell and a wall on each kept cell's edge
+    that borders a dropped cell or the shell's edge. All cells kept: the full shell, in order."""
+    m = GRID + 1
+    i, j = np.nonzero(keep)
+    cell = i * GRID + j
+    g2 = GRID * GRID
+    local = [cell, cell + g2, cell + 2 * g2, cell + 3 * g2]
+    a = i * m + j
+    b, c, d = a + m, a + 1, a + m + 1
+    pad = np.zeros((GRID + 2, GRID + 2), bool)
+    pad[1:-1, 1:-1] = keep
+    for (di, dj), (k0, k1) in (((-1, 0), (a, c)), ((1, 0), (b, d)), ((0, -1), (a, b)), ((0, 1), (c, d))):
+        open_ = ~pad[i + 1 + di, j + 1 + dj]
+        pair = _WALL[k0[open_], k1[open_]]
+        local += [pair[:, 0], pair[:, 1]]
+    return np.sort(np.concatenate(local))
+
+
+def _nurbs_keep(prim: BrepPrim, patches: np.ndarray, device) -> np.ndarray:
+    """(P, GRID, GRID) trim cell masks of the NURBS patches' shells (see _curved_keep)."""
+    face = np.asarray(prim.prim_face, np.int64)[patches]
+    trimmed = (np.asarray(prim.face_flags)[face] & FLAG_TRIMMED) != 0
+    keep = np.ones((len(patches), GRID, GRID), bool)
+    if trimmed.any():
+        tables = _trim_tables(prim, device, face[trimmed])
+        rects = np.asarray(prim.prim_uv, np.float64)[patches[trimmed]]
+        keep[trimmed] = _curved_keep(prim, patches[trimmed], rects, GRID, device, tables)
+    return keep
 
 
 def _curved_keep(prim: BrepPrim, owners: np.ndarray, rects: np.ndarray, n: int, device, tables) -> np.ndarray:
@@ -419,33 +474,6 @@ def _face_chord_ranges(prim: BrepPrim) -> tuple[np.ndarray, np.ndarray]:
     return first, last + 1
 
 
-def _shared_endpoints(segments: np.ndarray, first: np.ndarray, end: np.ndarray):
-    """Chord endpoints that share their a-value with another endpoint of the same face (see
-    _trim_cells_kernel): (face, a, lowest c, highest c) per shared a-value, sorted by face. Face f's
-    chords are segments[first[f]:end[f]]."""
-    count = end - first
-    seg_face = np.repeat(np.arange(len(first)), count)
-    seg = np.arange(count.sum()) + np.repeat(first - np.cumsum(count) + count, count)
-    s = segments[seg]
-    face = np.concatenate([seg_face, seg_face])
-    a = np.concatenate([s[:, 0], s[:, 2]])
-    c = np.concatenate([s[:, 1], s[:, 3]])
-    # = np.lexsort((a, face)): a stable integer sort (radix) after the float sort is much faster.
-    order = np.argsort(a, kind="stable")
-    order = order[np.argsort(face[order], kind="stable")]
-    face, a, c = face[order], a[order], c[order]
-    new = np.ones(len(a), bool)
-    new[1:] = (face[1:] != face[:-1]) | (a[1:] != a[:-1])
-    starts = np.flatnonzero(new)
-    if not len(starts):
-        return np.zeros(0, np.int64), np.zeros(0), np.zeros(0), np.zeros(0)
-    sizes = np.diff(np.append(starts, len(a)))
-    shared = sizes >= 2
-    c_lo = np.minimum.reduceat(c, starts)[shared]
-    c_hi = np.maximum.reduceat(c, starts)[shared]
-    return face[starts][shared], a[starts][shared], c_lo, c_hi
-
-
 @wp.kernel(enable_backward=False)
 def _trim_cells_kernel(
     faces: wp.array[wp.int32],
@@ -456,9 +484,9 @@ def _trim_cells_kernel(
     face_abs: wp.array[wp.float64],
     segments: wp.array2d[wp.float64],
     bulges: wp.array[wp.float64],
-    shared_first: wp.array[wp.int32],
-    shared_count: wp.array[wp.int32],
-    shared: wp.array2d[wp.float64],
+    vertical_first: wp.array[wp.int32],
+    vertical_count: wp.array[wp.int32],
+    vertical: wp.array2d[wp.float64],
     n: int,
     keep: wp.array3d[wp.uint8],
 ):
@@ -537,13 +565,13 @@ def _trim_cells_kernel(
             if height > cc:
                 above += 1
     # The face's chords exclude the ones along c with no bulge (loader._build_trim: the slab test needs
-    # no chord that no vertical ray crosses). Such a chord joins two chord endpoints at the same a, so
-    # cells at that a, within the c span of the endpoints there, also touch the boundary.
+    # no chord that no vertical ray crosses); the loader keeps them apart (BrepPrim.trim_verticals):
+    # cells at such a chord's a, within its c span, also touch the boundary.
     if touched == 0:
-        sb = shared_first[face]
-        for q in range(shared_count[face]):
-            va = shared[sb + q, 0]
-            if a0 <= va and va <= a1 and c0 <= shared[sb + q, 2] and shared[sb + q, 1] <= c1:
+        sb = vertical_first[face]
+        for q in range(vertical_count[face]):
+            va = vertical[sb + q, 0]
+            if a0 <= va and va <= a1 and c0 <= vertical[sb + q, 2] and vertical[sb + q, 1] <= c1:
                 touched = 1
     value = wp.uint8(0)
     if s == 0 or touched != 0 or (above & 1) == 1:  # no chords: an untrimmed face keeps every cell
@@ -574,9 +602,13 @@ def _trim_tables(prim: BrepPrim, device, faces: np.ndarray | None = None) -> dic
     face_abs = np.zeros(len(first))  # each face's largest |chord coordinate|: the slack's scale
     if len(seg):
         np.maximum.at(face_abs, np.repeat(np.arange(len(first)), count), np.abs(seg).max(axis=1))
-    sh_face, sh_a, sh_lo, sh_hi = _shared_endpoints(seg, first, end)
-    sh_first = np.searchsorted(sh_face, np.arange(len(first)))
-    sh_count = np.searchsorted(sh_face, np.arange(len(first)), side="right") - sh_first
+    # The chords the loader drops from the slab test (BrepPrim.trim_verticals) of the wanted faces.
+    vert = np.asarray(prim.trim_verticals, np.float64).reshape(-1, 4)
+    vert = vert[count[vert[:, 0].astype(np.int64)] > 0] if len(vert) else vert
+    vert = vert[np.argsort(vert[:, 0], kind="stable")]
+    v_face, v_a, v_lo, v_hi = vert[:, 0].astype(np.int64), vert[:, 1], vert[:, 2], vert[:, 3]
+    v_first = np.searchsorted(v_face, np.arange(len(first)))
+    v_count = np.searchsorted(v_face, np.arange(len(first)), side="right") - v_first
 
     def arr(values, dtype):
         return wp.array(np.ascontiguousarray(values), dtype=dtype, device=device)
@@ -588,9 +620,9 @@ def _trim_tables(prim: BrepPrim, device, faces: np.ndarray | None = None) -> dic
         "face_abs": arr(face_abs, wp.float64),
         "segments": arr(seg if len(seg) else np.zeros((1, 4)), wp.float64),
         "bulges": arr(bulge if len(seg) else np.zeros(1), wp.float64),
-        "shared_first": arr(sh_first.astype(np.int32), wp.int32),
-        "shared_count": arr(sh_count.astype(np.int32), wp.int32),
-        "shared": arr(np.stack([sh_a, sh_lo, sh_hi], 1) if len(sh_a) else np.zeros((1, 3)), wp.float64),
+        "vertical_first": arr(v_first.astype(np.int32), wp.int32),
+        "vertical_count": arr(v_count.astype(np.int32), wp.int32),
+        "vertical": arr(np.stack([v_a, v_lo, v_hi], 1) if len(v_a) else np.zeros((1, 3)), wp.float64),
     }
 
 
@@ -619,9 +651,9 @@ def _trim_cells_batch(
             t["face_abs"],
             t["segments"],
             t["bulges"],
-            t["shared_first"],
-            t["shared_count"],
-            t["shared"],
+            t["vertical_first"],
+            t["vertical_count"],
+            t["vertical"],
             n,
         ],
         outputs=[keep],
@@ -691,7 +723,12 @@ def _concat(a: Proxy, b: Proxy) -> Proxy:
         np.concatenate([a.patches, b.patches]),
         np.concatenate([a.shell_uv, b.shell_uv]),
         np.concatenate([a.tri_shell, b.tri_shell + np.int32(len(a.shell_uv))]),
+        np.concatenate([_tri_local(a), _tri_local(b)]),
     )
+
+
+def _tri_local(p: Proxy) -> np.ndarray:
+    return p.tri_local if p.tri_local is not None else np.zeros(len(p.tri_prim), np.int32)
 
 
 def build_proxy(prim: BrepPrim, device=None) -> Proxy:
@@ -741,14 +778,27 @@ def build_proxy(prim: BrepPrim, device=None) -> Proxy:
         outputs=[vertices],
         device=device,
     )
-    offsets = 2 * NODES * np.arange(len(patches), dtype=np.uint32)
+    # Trim-culled shells: cells the face's trim leaves entirely outside get no triangles. Masks repeat
+    # (most are full), so each distinct one is built once.
+    keep = _nurbs_keep(prim, patches, device)
+    packed = np.packbits(keep.reshape(len(patches), -1), axis=1)
+    _, first_item, inverse = np.unique(packed, axis=0, return_index=True, return_inverse=True)
+    shells = [_culled_shell(keep[i]) for i in first_item]
+    lengths = np.array([len(t) for t in shells], np.int64)
+    flat = np.concatenate(shells)
+    starts = np.cumsum(lengths) - lengths
+    count = lengths[inverse.reshape(-1)]
+    owner = np.repeat(np.arange(len(patches)), count)
+    rows = np.arange(count.sum()) + np.repeat(starts[inverse.reshape(-1)] - np.cumsum(count) + count, count)
+    local = flat[rows]
     nurbs = Proxy(
         vertices.numpy().reshape(-1, 3),
-        (SHELL_TRIANGLES.astype(np.uint32)[None] + offsets[:, None, None]).reshape(-1, 3),
-        np.repeat(patches, len(SHELL_TRIANGLES)),
+        (SHELL_ALL_TRIANGLES[local] + (2 * NODES * owner)[:, None]).astype(np.uint32),
+        patches[owner].astype(np.int32),
         patches,
         np.asarray(prim.prim_uv[patches], np.float32).reshape(-1, 4),
-        np.repeat(np.arange(len(patches), dtype=np.int32), len(SHELL_TRIANGLES)),
+        owner.astype(np.int32),
+        local.astype(np.int32),
     )
     return _concat(nurbs, analytic)
 
