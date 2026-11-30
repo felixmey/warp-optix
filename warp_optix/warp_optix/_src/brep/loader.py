@@ -674,6 +674,12 @@ def _solids_closed(kinds, solid, loop_off, eu_off, eu_edge) -> bool:
 
 
 _KERNELS = None
+# Where the loader's kernels run: the CPU in worker processes (see load_brep_prims).
+LOAD_DEVICE = "cpu"
+
+
+def _device_array(kernels, values, dtype):
+    return kernels.array(values, dtype, LOAD_DEVICE)
 
 
 def _kernels():
@@ -725,10 +731,10 @@ def _evaluate_packed_kernel(packed, uses: np.ndarray, cid: np.ndarray, t: np.nda
     weights = np.asarray(packed.weights, np.float64)
     if len(weights) != len(cvs):
         weights = np.ones(len(cvs))
-    out = wp.empty((len(t), cvs.shape[1]), dtype=wp.float64, device="cpu")
+    out = wp.empty((len(t), cvs.shape[1]), dtype=wp.float64, device=LOAD_DEVICE)
 
     def arr(values, dtype):
-        return wp.array(np.ascontiguousarray(values), dtype=dtype, device="cpu")
+        return wp.array(np.ascontiguousarray(values), dtype=dtype, device=LOAD_DEVICE)
 
     wp.launch(
         kernel,
@@ -745,7 +751,7 @@ def _evaluate_packed_kernel(packed, uses: np.ndarray, cid: np.ndarray, t: np.nda
             arr(weights, wp.float64),
         ],
         outputs=[out],
-        device="cpu",
+        device=LOAD_DEVICE,
     )
     return out.numpy()
 
@@ -1038,23 +1044,23 @@ def _face_periods(kinds, surfaces, faces, nurbs_index, counts, uo, vo, uk_off, v
         return out
     import warp as wp  # noqa: PLC0415
 
-    periods = wp.empty(len(index), dtype=wp.vec2d, device="cpu")
+    periods = wp.empty(len(index), dtype=wp.vec2d, device=LOAD_DEVICE)
     wp.launch(
         kernels.nurbs_periods,
         dim=len(index),
         inputs=[
-            kernels.array(counts[index].astype(np.int32), wp.int32),
-            kernels.array(orders.astype(np.int32), wp.int32),
-            kernels.array(uk_off[index].astype(np.int32), wp.int32),
-            kernels.array(vk_off[index].astype(np.int32), wp.int32),
-            kernels.array(cv_off[index].astype(np.int32), wp.int32),
-            kernels.array(uk, wp.float64),
-            kernels.array(vk, wp.float64),
-            kernels.array(cvs, wp.vec3d),
-            kernels.array(w, wp.float64),
+            _device_array(kernels, counts[index].astype(np.int32), wp.int32),
+            _device_array(kernels, orders.astype(np.int32), wp.int32),
+            _device_array(kernels, uk_off[index].astype(np.int32), wp.int32),
+            _device_array(kernels, vk_off[index].astype(np.int32), wp.int32),
+            _device_array(kernels, cv_off[index].astype(np.int32), wp.int32),
+            _device_array(kernels, uk, wp.float64),
+            _device_array(kernels, vk, wp.float64),
+            _device_array(kernels, cvs, wp.vec3d),
+            _device_array(kernels, w, wp.float64),
         ],
         outputs=[periods],
-        device="cpu",
+        device=LOAD_DEVICE,
     )
     out[nurbs] = periods.numpy()
     return out
@@ -1070,23 +1076,23 @@ def _analytic_bounds(kinds, surfaces, faces, face_range, n: int = 24) -> dict:
     import warp as wp  # noqa: PLC0415
 
     sel = [surfaces[f] for f in analytic]
-    lo = wp.empty(len(sel), dtype=wp.vec3d, device="cpu")
-    hi = wp.empty(len(sel), dtype=wp.vec3d, device="cpu")
+    lo = wp.empty(len(sel), dtype=wp.vec3d, device=LOAD_DEVICE)
+    hi = wp.empty(len(sel), dtype=wp.vec3d, device=LOAD_DEVICE)
     wp.launch(
         kernels.analytic_bounds,
         dim=len(sel),
         inputs=[
-            kernels.array(np.array([s_.kind for s_ in sel], np.int32), wp.int32),
-            kernels.array(np.array([s_.origin for s_ in sel], np.float64), wp.vec3d),
-            kernels.array(np.array([s_.x for s_ in sel], np.float64), wp.vec3d),
-            kernels.array(np.array([s_.y for s_ in sel], np.float64), wp.vec3d),
-            kernels.array(np.array([s_.axis for s_ in sel], np.float64), wp.vec3d),
-            kernels.array(np.array([s_.params for s_ in sel], np.float64), wp.vec2d),
-            kernels.array(np.asarray(face_range, np.float64)[analytic], wp.vec4d),
+            _device_array(kernels, np.array([s_.kind for s_ in sel], np.int32), wp.int32),
+            _device_array(kernels, np.array([s_.origin for s_ in sel], np.float64), wp.vec3d),
+            _device_array(kernels, np.array([s_.x for s_ in sel], np.float64), wp.vec3d),
+            _device_array(kernels, np.array([s_.y for s_ in sel], np.float64), wp.vec3d),
+            _device_array(kernels, np.array([s_.axis for s_ in sel], np.float64), wp.vec3d),
+            _device_array(kernels, np.array([s_.params for s_ in sel], np.float64), wp.vec2d),
+            _device_array(kernels, np.asarray(face_range, np.float64)[analytic], wp.vec4d),
             n,
         ],
         outputs=[lo, hi],
-        device="cpu",
+        device=LOAD_DEVICE,
     )
     return dict(zip(analytic, zip(lo.numpy(), hi.numpy(), strict=True), strict=True))
 
@@ -1135,7 +1141,10 @@ def _nurbs_pieces(
     span_surface = np.concatenate(span_surface).astype(np.int32)
     span_face = np.concatenate(span_face).astype(np.int32)
     spans = len(span_face)
-    a = kernels.array
+
+    def a(values, dtype):
+        return _device_array(kernels, values, dtype)
+
     common = [
         a(span_surface, wp.int32),
         a(span_knots, wp.vec2i),
@@ -1157,23 +1166,23 @@ def _nurbs_pieces(
         int(ELONGATED_SPLITS),
         float(diag),
     ]
-    piece_count = wp.zeros(spans, dtype=wp.int32, device="cpu")
-    cv_count = wp.zeros(spans, dtype=wp.int32, device="cpu")
-    error = wp.zeros(1, dtype=wp.int32, device="cpu")
-    empty = [wp.empty(1, dtype=t, device="cpu") for t in (wp.vec4d, wp.vec2i, wp.vec3d, wp.float64, wp.vec4d)]
+    piece_count = wp.zeros(spans, dtype=wp.int32, device=LOAD_DEVICE)
+    cv_count = wp.zeros(spans, dtype=wp.int32, device=LOAD_DEVICE)
+    error = wp.zeros(1, dtype=wp.int32, device=LOAD_DEVICE)
+    empty = [wp.empty(1, dtype=t, device=LOAD_DEVICE) for t in (wp.vec4d, wp.vec2i, wp.vec3d, wp.float64, wp.vec4d)]
     wp.launch(
         kernels.bezier_pieces,
         spans,
         [*common, 0, piece_count, cv_count, piece_count, cv_count, *empty, error],
-        device="cpu",
+        device=LOAD_DEVICE,
     )
     pc, cc = piece_count.numpy().astype(np.int64), cv_count.numpy().astype(np.int64)
     n, c = int(pc.sum()), int(cc.sum())
-    rect = wp.empty(max(n, 1), dtype=wp.vec4d, device="cpu")
-    degree = wp.empty(max(n, 1), dtype=wp.vec2i, device="cpu")
-    bounds = wp.empty(max(2 * n, 1), dtype=wp.vec3d, device="cpu")
-    tols = wp.empty(max(n, 1), dtype=wp.float64, device="cpu")
-    out_cvs = wp.empty(max(c, 1), dtype=wp.vec4d, device="cpu")
+    rect = wp.empty(max(n, 1), dtype=wp.vec4d, device=LOAD_DEVICE)
+    degree = wp.empty(max(n, 1), dtype=wp.vec2i, device=LOAD_DEVICE)
+    bounds = wp.empty(max(2 * n, 1), dtype=wp.vec3d, device=LOAD_DEVICE)
+    tols = wp.empty(max(n, 1), dtype=wp.float64, device=LOAD_DEVICE)
+    out_cvs = wp.empty(max(c, 1), dtype=wp.vec4d, device=LOAD_DEVICE)
     wp.launch(
         kernels.bezier_pieces,
         spans,
@@ -1191,7 +1200,7 @@ def _nurbs_pieces(
             out_cvs,
             error,
         ],
-        device="cpu",
+        device=LOAD_DEVICE,
     )
     if error.numpy()[0]:
         raise ValueError("non-positive NURBS weights break the convex-hull bounds")
@@ -1275,17 +1284,20 @@ def _face_loops_batched(
             loop_poly.append((first_point, total - first_point))
     if not sel:
         return {}
-    a = kernels.array
+
+    def a(values, dtype):
+        return _device_array(kernels, values, dtype)
+
     sf = [surfaces[f] for f in sel]
     nurbs = counts is not None
 
     def nurbs_arr(values, dtype, empty):
         return a(values if nurbs else empty, dtype)
 
-    poly = wp.empty(max(total, 1), dtype=wp.vec2d, device="cpu")
-    loop_open = wp.empty(len(loop_use), dtype=wp.int32, device="cpu")
-    loop_box = wp.empty(len(loop_use), dtype=wp.vec4d, device="cpu")
-    gap = wp.empty(len(sel), dtype=wp.float64, device="cpu")
+    poly = wp.empty(max(total, 1), dtype=wp.vec2d, device=LOAD_DEVICE)
+    loop_open = wp.empty(len(loop_use), dtype=wp.int32, device=LOAD_DEVICE)
+    loop_box = wp.empty(len(loop_use), dtype=wp.vec4d, device=LOAD_DEVICE)
+    gap = wp.empty(len(sel), dtype=wp.float64, device=LOAD_DEVICE)
     wp.launch(
         kernels.face_loops,
         len(sel),
@@ -1317,10 +1329,10 @@ def _face_loops_batched(
             nurbs_arr(vk, wp.float64, np.zeros(1)),
             nurbs_arr(cvs, wp.vec3d, np.zeros((1, 3))),
             nurbs_arr(w, wp.float64, np.zeros(1)),
-            wp.zeros(len(uses), dtype=wp.float64, device="cpu"),
+            wp.zeros(len(uses), dtype=wp.float64, device=LOAD_DEVICE),
         ],
         outputs=[poly, loop_open, loop_box, gap],
-        device="cpu",
+        device=LOAD_DEVICE,
     )
     points, is_open = poly.numpy(), loop_open.numpy()
     stats = prim_data["stats"]
@@ -1385,11 +1397,14 @@ def _build_trims_batched(face_polys: dict, face_range, face_period, num_slabs: i
     rng = np.asarray(face_range, np.float64)[faces]
     swaps = np.array(swaps, bool)
     lo_hi = np.where(swaps[:, None], rng[:, 2:4], rng[:, 0:2])
-    a = kernels.array
-    seg = wp.empty(max(total, 1), dtype=wp.vec4d, device="cpu")
-    bulge = wp.empty(max(total, 1), dtype=wp.float64, device="cpu")
-    span = wp.empty(max(total, 1), dtype=wp.vec2d, device="cpu")
-    state = wp.empty(max(total, 1), dtype=wp.int32, device="cpu")
+
+    def a(values, dtype):
+        return _device_array(kernels, values, dtype)
+
+    seg = wp.empty(max(total, 1), dtype=wp.vec4d, device=LOAD_DEVICE)
+    bulge = wp.empty(max(total, 1), dtype=wp.float64, device=LOAD_DEVICE)
+    span = wp.empty(max(total, 1), dtype=wp.vec2d, device=LOAD_DEVICE)
+    state = wp.empty(max(total, 1), dtype=wp.int32, device=LOAD_DEVICE)
     if total:
         wp.launch(
             kernels.trim_chords,
@@ -1407,7 +1422,7 @@ def _build_trims_batched(face_polys: dict, face_range, face_period, num_slabs: i
                 a(lo_hi, wp.vec2d),
             ],
             outputs=[seg, bulge, span, state],
-            device="cpu",
+            device=LOAD_DEVICE,
         )
     seg, bulge, span, state = seg.numpy()[:total], bulge.numpy()[:total], span.numpy()[:total], state.numpy()[:total]
     keep = state == 1
@@ -2105,7 +2120,7 @@ def load_brep_prims(prims, *, workers: int | None = None, **options) -> list[Bre
     if kernels is not None:  # build the workers' kernels once, so they only load them from Warp's cache
         import warp as wp  # noqa: PLC0415
 
-        wp.load_module(kernels, device="cpu")
+        wp.load_module(kernels, device=LOAD_DEVICE)
     # Workers run this file as a module of that name (pickled classes resolve to it) without
     # importing the warp_optix package: Warp's import alone takes 0.4 s, 3.4 s when 20 start at once.
     boot = (
