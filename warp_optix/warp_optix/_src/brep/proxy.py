@@ -464,11 +464,13 @@ def _face_chord_ranges(prim: BrepPrim) -> tuple[np.ndarray, np.ndarray]:
     base, count = prim.face_slab[:, 0].astype(np.int64), prim.face_slab[:, 1].astype(np.int64)
     starts = np.asarray(prim.slab_start, np.int64)
     lo, hi = starts[base], starts[base + count]
-    face = np.repeat(np.arange(nfaces), hi - lo)
     entry = np.arange((hi - lo).sum()) + np.repeat(lo - np.cumsum(hi - lo) + (hi - lo), hi - lo)
     ids = np.asarray(prim.slab_segments, np.int64)[entry]
-    np.minimum.at(first, face, ids)
-    np.maximum.at(last, face, ids)
+    some = hi > lo  # entries are grouped by face, in face order: reduce each face's run
+    if some.any():
+        runs = np.cumsum(hi - lo)[some] - (hi - lo)[some]
+        first[some] = np.minimum.reduceat(ids, runs)
+        last[some] = np.maximum.reduceat(ids, runs)
     empty = last < 0
     first[empty], last[empty] = 0, -1
     return first, last + 1
@@ -601,7 +603,8 @@ def _trim_tables(prim: BrepPrim, device, faces: np.ndarray | None = None) -> dic
     bulge = np.asarray(prim.segment_bulge, np.float64)[seg_ids]
     face_abs = np.zeros(len(first))  # each face's largest |chord coordinate|: the slack's scale
     if len(seg):
-        np.maximum.at(face_abs, np.repeat(np.arange(len(first)), count), np.abs(seg).max(axis=1))
+        some = count > 0
+        face_abs[some] = np.maximum.reduceat(np.abs(seg).max(axis=1), first[some])
     # The chords the loader drops from the slab test (BrepPrim.trim_verticals) of the wanted faces.
     vert = np.asarray(prim.trim_verticals, np.float64).reshape(-1, 4)
     vert = vert[count[vert[:, 0].astype(np.int64)] > 0] if len(vert) else vert
