@@ -10,6 +10,7 @@ import pytest
 import warp as wp
 
 pxr = pytest.importorskip("pxr")
+from brep_reference import Surface, face_surface  # noqa: E402
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdShade  # noqa: E402
 from warp_optix._src.brep import loader  # noqa: E402
 
@@ -123,7 +124,7 @@ def test_loader_reads_surfaces_orientation_and_seam_trims(tmp_path):
     prim = loader.load_brep_prim(stage.GetPrimAtPath("/Ball"), np.eye(4))
 
     assert list(prim.face_kind) == [loader.SPHERE]
-    surface = prim.surfaces[0]
+    surface = face_surface(prim, 0)
     np.testing.assert_allclose(surface.evaluate(np.array([0.0]), np.array([0.0])), [[2.0, 0.0, 0.0]], atol=1e-12)
     # Outward normal: the solid region's faceuse is "opposite", so the normal is not flipped.
     assert prim.face_flags[0] & loader.FLAG_SOLID
@@ -265,6 +266,34 @@ def _write_nurbs_dome(path):
     stage.GetRootLayer().Save()
 
 
+def _add_pcurve_loop(prim, ring):
+    """Give the one-face BrepArray ``prim`` a trim loop through UV vertices ``ring`` (closed polygon)
+    of degree-1 pcurves, one edge use per side (3D edges are placeholders the pcurves supersede)."""
+    t = Sdf.ValueTypeNames
+
+    def attr(name, type_name, value):
+        prim.CreateAttribute(name, type_name, custom=False, variability=Sdf.VariabilityUniform).Set(value)
+
+    ring = np.asarray(ring, np.float64)
+    n = len(ring)
+    attr("face:trimType", t.TokenArray, ["general"])
+    attr("face:loopCount", t.UIntArray, [1])
+    attr("loop:edgeuseCount", t.UIntArray, [n])
+    attr("edgeuse:edgeIndex", t.UIntArray, list(range(n)))
+    attr("edgeuse:orientationType", t.TokenArray, ["same"] * n)
+    attr("edge:curveType", t.TokenArray, ["BrepCurve3dLineAPI"] * n)
+    attr("edge:range", t.DoubleArray, [0.0, 1.0] * n)
+    attr("brep:edge3dLine:curve3d:line:origin", t.Point3dArray, [Gf.Vec3d(0.0)] * n)
+    attr("brep:edge3dLine:curve3d:line:direction", t.Vector3dArray, [Gf.Vec3d(1.0, 0.0, 0.0)] * n)
+    uvb = "brep:curveUv:nurb:"
+    attr(uvb + "vertexCount", t.UIntArray, [2] * n)
+    attr(uvb + "order", t.UIntArray, [2] * n)
+    corners = [Gf.Vec2d(*map(float, ring[(k + d) % n])) for k in range(n) for d in (0, 1)]
+    attr(uvb + "controlVertices", t.Double2Array, corners)
+    attr(uvb + "knots", t.DoubleArray, [0.0, 0.0, 1.0, 1.0] * n)
+    attr(uvb + "weights", t.DoubleArray, [1.0] * (2 * n))
+
+
 def _bicubic(pw, s, t):
     """Reference: a bicubic rational Bezier patch, (4, 4, 4) homogeneous control points, at (s, t)."""
 
@@ -348,7 +377,7 @@ def test_analytic_shells_enclose_narrow_bands(kind, params, rect):
     )
     points = vertices.numpy()[0].astype(np.float64)
     triangles = points[proxy._culled_topology(np.ones((n, n), bool))]
-    surface = loader.Surface(kind, params=params)
+    surface = Surface(kind, params=params)
     rng = np.random.default_rng(0)
     count = 2000
     u = rng.uniform(rect[0], rect[1], count)
@@ -680,7 +709,7 @@ def test_trim_cells_drop_the_hole_between_edges_sampled_at_the_same_a(tmp_path, 
     assert keep[0].all() and keep[:, 0].all()  # cells on the outer edges
 
 
-def test_trimmed_nurbs_shells_drop_cells_outside_the_trim(tmp_path, monkeypatch):
+def test_trimmed_nurbs_shells_drop_cells_outside_the_trim(tmp_path):
     """NURBS shells on a trimmed face skip the cells the trim leaves outside, and every point of
     the face inside the trim still lies in a kept cell."""
     from warp_optix._src.brep import proxy  # noqa: PLC0415
@@ -688,13 +717,9 @@ def test_trimmed_nurbs_shells_drop_cells_outside_the_trim(tmp_path, monkeypatch)
     path = tmp_path / "trimmed_dome.usda"
     _write_nurbs_dome(path)
     stage = Usd.Stage.Open(str(path))
-    stage.GetPrimAtPath("/Dome").GetAttribute("face:trimType").Set(["general"])
+    # A diamond: cuts every cell row diagonally.
+    _add_pcurve_loop(stage.GetPrimAtPath("/Dome"), [[0.5, 0.05], [0.95, 0.5], [0.5, 0.95], [0.05, 0.5]])
     stage.GetRootLayer().Save()
-    # A diamond: cuts every cell row diagonally (vertices interleaved with chord midpoints).
-    ring = np.array(
-        [[0.5, 0.05], [0.725, 0.275], [0.95, 0.5], [0.725, 0.725], [0.5, 0.95], [0.275, 0.725], [0.05, 0.5]]
-    )
-    monkeypatch.setattr(loader, "_face_loops_uv", lambda *args: ([ring], []))
     (prim,) = loader.load_stage(str(path))
     shells = proxy.build_proxy(prim)
     g2 = proxy.GRID * proxy.GRID
@@ -716,102 +741,9 @@ def test_trimmed_nurbs_shells_drop_cells_outside_the_trim(tmp_path, monkeypatch)
         assert all((ii * proxy.GRID + jj) in kept for ii, jj in zip(i[inside], j[inside]))
 
 
-def test_elongated_patches_split_exactly():
-    """split_elongated halves a long rational Bezier patch along its length into pieces that are the
-    same surface over their parameter rectangles, each at most MAX_TRIMMED_ASPECT long."""
-    rng = np.random.default_rng(5)
-    s = np.linspace(0.0, 1.0, 4)[:, None]
-    points = np.zeros((4, 2, 3))
-    points[:, :, 0] = 20.0 * s  # 20 long along s, 1 wide along t, curved
-    points[:, 1, 1] = 1.0
-    points[:, :, 2] = (rng.uniform(-0.5, 0.5, 4))[:, None]
-    weights = rng.uniform(0.5, 2.0, (4, 2))
-    pw = np.concatenate([points * weights[..., None], weights[..., None]], -1)
-    pieces = loader.split_elongated(pw, (2.0, 4.0, 10.0, 11.0))
-    assert 1 < len(pieces) <= 2**loader.ELONGATED_SPLITS
-    assert sum((r[1] - r[0]) * (r[3] - r[2]) for _, r in pieces) == pytest.approx(2.0)
-
-    def evaluate(net, a, b):
-        p, q = net.shape[0] - 1, net.shape[1] - 1
-        bu = np.array([math.comb(p, i) * a**i * (1 - a) ** (p - i) for i in range(p + 1)])
-        bv = np.array([math.comb(q, j) * b**j * (1 - b) ** (q - j) for j in range(q + 1)])
-        h = np.einsum("i,j,ijk->k", bu, bv, net)
-        return h[:3] / h[3]
-
-    for net, (a0, a1, b0, b1) in pieces:
-        for a, b in rng.uniform(0.0, 1.0, (8, 2)):
-            u, v = a0 + a * (a1 - a0), b0 + b * (b1 - b0)
-            np.testing.assert_allclose(evaluate(net, a, b), evaluate(pw, (u - 2.0) / 2.0, v - 10.0), atol=1e-9)
-
-
-def _random_curves(rng, count, dim):
-    curves = []
-    for _ in range(count):
-        order = int(rng.integers(2, 8))
-        n = int(rng.integers(order, order + 9))
-        inner = np.sort(rng.uniform(0.0, 3.0, n - order))
-        if len(inner) > 2:
-            inner[1] = inner[0]  # a repeated knot
-        knots = np.concatenate([np.zeros(order), inner, np.full(order, 3.0)])
-        curves.append(loader.NurbsCurve(rng.normal(size=(n, dim)), rng.uniform(0.5, 2.0, n), knots, order))
-    return curves
-
-
-def test_batched_curve_evaluation_matches_each_curve():
-    rng = np.random.default_rng(11)
-    curves = _random_curves(rng, 40, 2) + _random_curves(rng, 20, 3)
-    params = [np.linspace(-0.1, 3.1, int(rng.integers(3, 60))) for _ in curves]
-    for curve, t, got in zip(curves, params, loader.evaluate_curves(curves, params, max_cells=64)):
-        np.testing.assert_array_equal(got, curve.evaluate(t))
-
-
-def test_pcurve_samples_match_each_curve():
-    """The loader samples a prim's trim curves in one Warp CPU kernel launch, exactly as
-    NurbsCurve.evaluate at np.linspace over the domain (2n + 1 samples) would."""
-    rng = np.random.default_rng(12)
-    curves = _random_curves(rng, 50, 2)
-    counts = np.array([len(c.points) for c in curves])
-    orders = np.array([c.order for c in curves])
-    counts[7] = orders[7] = 0  # an edge use without a pcurve
-    kept = [c for i, c in enumerate(curves) if i != 7]
-    packed = loader._Packed(
-        counts,
-        orders,
-        np.concatenate([c.points for c in kept]),
-        np.concatenate([c.knots for c in kept]),
-        np.concatenate([c.weights for c in kept]),
-    )
-    prim_data = {"uv_curves": packed, "samples_per_span": 6}
-    samples = loader._sample_pcurves(prim_data, 0, len(curves))
-    assert 7 not in samples and len(samples) == len(curves) - 1
-    for eu, uv in samples.items():
-        curve = packed.curve(eu)
-        n = max(8, 6 * curve.spans() * (curve.order - 1))
-        np.testing.assert_array_equal(uv, curve.evaluate(np.linspace(*curve.domain, 2 * n + 1)))
-
-
-def test_parallel_load_matches_in_process_load(tmp_path, monkeypatch):
-    """Worker processes (pulling face-range tasks) load prims exactly like the in-process loader."""
-    import dataclasses  # noqa: PLC0415
-
-    _write_holed_plate(tmp_path / "plate.usda")
-    _write_nurbs_dome(tmp_path / "dome.usda")
-    sphere = _write_sphere_brep(tmp_path / "half.usda", trimmed=True)
-    stages = [Usd.Stage.Open(str(tmp_path / "plate.usda")), Usd.Stage.Open(str(tmp_path / "dome.usda")), sphere]
-    prims = [stage.GetPrimAtPath(path) for stage, path in zip(stages, ("/Plate", "/Dome", "/Ball"), strict=True)]
-    serial = loader.load_brep_prims(prims, workers=1)
-    monkeypatch.setattr(loader, "PARALLEL_MIN_COST", 0)
-    parallel = loader.load_brep_prims(prims, workers=2)
-    for a, b in zip(serial, parallel, strict=True):
-        for f in dataclasses.fields(a):
-            u, v = getattr(a, f.name), getattr(b, f.name)
-            if isinstance(u, np.ndarray):
-                np.testing.assert_array_equal(u, v, err_msg=f.name)
-
-
 def _write_nurbs_faces(path, surfaces):
     """One BrepArray with a trimmed NURBS face per (uorder, vorder, uknots, vknots, cvs (nu, nv, 3),
-    weights (nu, nv)) in ``surfaces``; trims come from a monkeypatched _face_loops_uv."""
+    weights (nu, nv)) in ``surfaces``, each trimmed by a rectangle 10% inside its domain."""
     stage = Usd.Stage.CreateNew(str(path))
     prim = stage.DefinePrim("/Faces", "BrepArray")
     t = Sdf.ValueTypeNames
@@ -830,7 +762,29 @@ def _write_nurbs_faces(path, surfaces):
     attr("faceuse:orientationType", t.TokenArray, ["same"] * n)
     attr("face:surfaceType", t.TokenArray, ["BrepSurfaceNurbAPI"] * n)
     attr("face:trimType", t.TokenArray, ["general"] * n)
-    attr("face:loopCount", t.UIntArray, [0] * n)
+    # Per face, a loop of degree-1 pcurves 10% inside its parameter range.
+    attr("face:loopCount", t.UIntArray, [1] * n)
+    attr("loop:edgeuseCount", t.UIntArray, [4] * n)
+    attr("edgeuse:edgeIndex", t.UIntArray, list(range(4 * n)))
+    attr("edgeuse:orientationType", t.TokenArray, ["same"] * (4 * n))
+    attr("edge:curveType", t.TokenArray, ["BrepCurve3dLineAPI"] * (4 * n))
+    attr("edge:range", t.DoubleArray, [0.0, 1.0] * (4 * n))
+    attr("brep:edge3dLine:curve3d:line:origin", t.Point3dArray, [Gf.Vec3d(0.0)] * (4 * n))
+    attr("brep:edge3dLine:curve3d:line:direction", t.Vector3dArray, [Gf.Vec3d(1.0, 0.0, 0.0)] * (4 * n))
+    loop_cvs = []
+    for s_ in surfaces:
+        (ku, kv, uk, vk) = s_[:4]
+        u0, u1 = uk[ku - 1], uk[len(uk) - ku]
+        v0, v1 = vk[kv - 1], vk[len(vk) - kv]
+        du, dv = 0.1 * (u1 - u0), 0.1 * (v1 - v0)
+        ring = [(u0 + du, v0 + dv), (u1 - du, v0 + dv), (u1 - du, v1 - dv), (u0 + du, v1 - dv)]
+        loop_cvs += [Gf.Vec2d(*map(float, ring[(k + d) % 4])) for k in range(4) for d in (0, 1)]
+    uvb = "brep:curveUv:nurb:"
+    attr(uvb + "vertexCount", t.UIntArray, [2] * (4 * n))
+    attr(uvb + "order", t.UIntArray, [2] * (4 * n))
+    attr(uvb + "controlVertices", t.Double2Array, loop_cvs)
+    attr(uvb + "knots", t.DoubleArray, [0.0, 0.0, 1.0, 1.0] * (4 * n))
+    attr(uvb + "weights", t.DoubleArray, [1.0] * (8 * n))
     ranges = []
     for s in surfaces:
         (ku, kv, uk, vk) = s[:4]
@@ -849,9 +803,9 @@ def _write_nurbs_faces(path, surfaces):
     return stage
 
 
-def test_nurbs_primitive_kernels_match_the_numpy_loader(tmp_path, monkeypatch):
-    """Bezier spans, flatness subdivision, the elongated split and bicubic elevation in Warp kernels
-    give the NumPy loader's primitives: same patches in the same order, control points to rounding."""
+def test_loaded_patches_reproduce_their_nurbs_surfaces(tmp_path):
+    """Bezier spans, flatness subdivision, the split of long patches on trimmed faces and bicubic
+    elevation give patches that are exactly their NURBS surface over their parameter rectangles."""
     rng = np.random.default_rng(21)
     surfaces = []
     for ku, kv, nu, nv, length in ((4, 4, 7, 5, 1.0), (3, 6, 5, 6, 1.0), (2, 3, 4, 6, 1.0), (4, 2, 9, 2, 30.0)):
@@ -866,39 +820,37 @@ def test_nurbs_primitive_kernels_match_the_numpy_loader(tmp_path, monkeypatch):
         cvs = np.stack([u, v, rng.uniform(-0.3, 0.3, (nu, nv))], -1)
         surfaces.append((ku, kv, knots(ku, nu), knots(kv, nv), cvs, rng.uniform(0.6, 1.6, (nu, nv))))
     stage = _write_nurbs_faces(tmp_path / "faces.usda", surfaces)
-    ring = np.array([[0.1, 0.1], [0.5, 0.1], [0.9, 0.1], [0.9, 0.5], [0.9, 0.9], [0.5, 0.9], [0.1, 0.9]])
-    monkeypatch.setattr(loader, "_face_loops_uv", lambda *args: ([ring], []))
     prim = stage.GetPrimAtPath("/Faces")
-    fast = loader.load_brep_prim(prim, np.eye(4))
-    monkeypatch.setattr(loader, "_kernels", lambda: None)
-    reference = loader.load_brep_prim(prim, np.eye(4))
-    assert len(reference.prim_kind) > 4 * len(surfaces)  # subdivided and split
-    np.testing.assert_array_equal(fast.prim_face, reference.prim_face)
-    np.testing.assert_array_equal(fast.prim_degree, reference.prim_degree)
-    np.testing.assert_array_equal(fast.prim_cv, reference.prim_cv)
-    np.testing.assert_allclose(fast.prim_uv, reference.prim_uv, rtol=0, atol=1e-12)
-    np.testing.assert_allclose(fast.cvs, reference.cvs, rtol=0, atol=1e-12)
-    np.testing.assert_allclose(fast.prim_bounds, reference.prim_bounds, rtol=0, atol=1e-12)
-    np.testing.assert_allclose(fast.prim_tol, reference.prim_tol, rtol=1e-9)
+    loaded = loader.load_brep_prim(prim, np.eye(4))
+    assert np.all(loaded.face_flags & loader.FLAG_TRIMMED)
+    assert np.count_nonzero(loaded.prim_face == 3) > 4  # the 30 x 1 face's spans were halved along it
+    for k in range(len(loaded.prim_kind)):
+        ref = face_surface(loaded, int(loaded.prim_face[k]), prim)
+        p, q = loaded.prim_degree[k] + 1
+        net = loaded.cvs[loaded.prim_cv[k] : loaded.prim_cv[k] + p * q].reshape(p, q, 4)
+        u0, u1, v0, v1 = loaded.prim_uv[k]
+        s_, t_ = rng.uniform(0.0, 1.0, (2, 6))
+        bu = np.array([[math.comb(p - 1, i) * x**i * (1 - x) ** (p - 1 - i) for i in range(p)] for x in s_])
+        bv = np.array([[math.comb(q - 1, j) * y**j * (1 - y) ** (q - 1 - j) for j in range(q)] for y in t_])
+        h = np.einsum("ni,nj,ijk->nk", bu, bv, net)
+        got = h[:, :3] / h[:, 3:]
+        want = ref.evaluate(u0 + s_ * (u1 - u0), v0 + t_ * (v1 - v0))
+        np.testing.assert_allclose(got, want, rtol=0, atol=1e-10)
 
 
-@pytest.mark.parametrize("order", [2, 3])
-def test_trim_kernels_match_the_numpy_loader(tmp_path, monkeypatch, order):
-    """Trim loops from pcurves (degree-1 pcurves as corners, others sampled), their chords, slabs and
-    verticals in Warp kernels are the NumPy loader's, bit for bit."""
-    import dataclasses  # noqa: PLC0415
-
+@pytest.mark.parametrize("order", [0, 2, 3])
+def test_plate_trims_from_pcurves_and_projected_edges(tmp_path, order):
+    """The holed plate's trims, from degree-1 pcurves (corners), sampled degree-2 pcurves or
+    projected 3D edges (order 0), on a plane frame rotated in its plane: the hole is cut out."""
     _write_holed_plate(tmp_path / "plate.usda", frame_angle=0.3, half_range=1.3, pcurve_order=order)
     stage = Usd.Stage.Open(str(tmp_path / "plate.usda"))
-    prim = stage.GetPrimAtPath("/Plate")
-    fast = loader.load_brep_prim(prim, np.eye(4))
-    assert fast.stats["pcurve_edgeuses"] == 8 and fast.face_flags[0] & loader.FLAG_TRIMMED
-    monkeypatch.setattr(loader, "_kernels", lambda: None)
-    reference = loader.load_brep_prim(prim, np.eye(4))
-    for f in dataclasses.fields(fast):
-        u, v = getattr(fast, f.name), getattr(reference, f.name)
-        if isinstance(u, np.ndarray):
-            np.testing.assert_array_equal(u, v, err_msg=f.name)
+    plate = loader.load_brep_prim(stage.GetPrimAtPath("/Plate"), np.eye(4))
+    assert plate.face_flags[0] & loader.FLAG_TRIMMED
+    assert plate.stats["pcurve_edgeuses"] == (8 if order else 0)
+    c, s_ = math.cos(0.3), math.sin(0.3)
+    for x, y, inside in ((0.0, 0.0, False), (0.7, 0.0, True), (0.0, -0.7, True), (0.3, 0.3, False), (1.2, 0.0, False)):
+        u, v = c * x + s_ * y, -s_ * x + c * y
+        assert _inside(plate, 0, u, v) == inside, (x, y)
 
 
 def test_tori_get_their_own_intersection_program():

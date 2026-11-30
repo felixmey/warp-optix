@@ -11,10 +11,12 @@ import pytest
 import warp as wp
 
 pytest.importorskip("pxr")
+from brep_reference import Surface, face_surface
 from pxr import Gf, Sdf, Usd
-from test_brep import _inside, _write_nurbs_dome
+from test_brep import _add_pcurve_loop, _inside, _write_nurbs_dome
 from warp_optix._src.brep import device as bd
 from warp_optix._src.brep import loader
+from warp_optix._src.brep import loader_kernels as lk
 
 pytestmark = pytest.mark.usd
 
@@ -176,7 +178,8 @@ def test_patches_far_from_the_origin_intersect_like_near_ones(tmp_path, monkeypa
             hits[name, shells] = int(hit.sum())
             # Each hit lies on the exact surface (its float64 foot point), well within the shell.
             points = origin + depth[hit][:, None] * direction[hit]
-            surface = prim.surfaces[0]
+            usd_stage = Usd.Stage.Open(str(path))
+            surface = face_surface(prim, 0, usd_stage.GetPseudoRoot().GetChildren()[0])
             foot = surface.evaluate(*surface.invert(points).T)
             assert np.linalg.norm(points - foot, axis=1).max() < 3e-4, (name, shells)
             if bd.DIAGNOSTICS:
@@ -267,6 +270,18 @@ def test_packed_patch_bounds_contain_anchored_patches(tmp_path):
         assert np.abs((points - r["origin"]) @ axes).max() <= 1.0
 
 
+@wp.kernel
+def _outside_trim_kernel(
+    rects: wp.array(dtype=wp.vec4d),
+    swap: int,
+    segs: wp.array(dtype=wp.vec4d),
+    bulges: wp.array(dtype=wp.float64),
+    out: wp.array(dtype=wp.int32),
+):
+    i = wp.tid()
+    out[i] = int(lk._outside_trim(rects[i], swap, 0, segs.shape[0], segs, bulges))
+
+
 @pytest.mark.parametrize("swap", [False, True])
 def test_trim_culling_keeps_boundaries_and_bulges(swap):
     # A square hole inside a larger square. Vertical chords are omitted, as in slab packing.
@@ -276,7 +291,19 @@ def test_trim_culling_keeps_boundaries_and_bulges(swap):
     def outside(rect, segs=segs, bulges=bulges):
         if swap:
             rect = (rect[2], rect[3], rect[0], rect[1])
-        return loader._patch_outside_trim(rect, segs, bulges, swap)
+        out = wp.zeros(1, dtype=wp.int32)
+        wp.launch(
+            _outside_trim_kernel,
+            1,
+            [
+                wp.array([rect], dtype=wp.vec4d),
+                int(swap),
+                wp.array(segs, dtype=wp.vec4d),
+                wp.array(bulges, dtype=wp.float64),
+                out,
+            ],
+        )
+        return bool(out.numpy()[0])
 
     assert outside((-0.5, 0.5, -0.5, 0.5))  # inside the hole
     assert outside((-0.5, 0.5, 3, 4))  # outside the face
@@ -289,38 +316,45 @@ def test_trim_culling_keeps_boundaries_and_bulges(swap):
     assert not outside((-0.2, 0.2, 0.65, 0.75), bulges=curved)
 
 
-def test_loader_removes_only_outside_subpatches(tmp_path, monkeypatch):
+def test_loader_removes_only_outside_subpatches(tmp_path):
+    """Patches entirely outside the trim are dropped; every point inside it keeps a patch."""
     path = tmp_path / "trimmed_dome.usda"
     _write_nurbs_dome(path)
     stage = Usd.Stage.Open(str(path))
-    stage.GetPrimAtPath("/Dome").GetAttribute("face:trimType").Set(["general"])
+    _add_pcurve_loop(stage.GetPrimAtPath("/Dome"), [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]])
     stage.GetRootLayer().Save()
-    # Supply an outer square with vertices interleaved with chord midpoints, as the edge loader
-    # does. This exercises trim packing and patch pruning independently of edge projection.
-    ring = np.array([[0.25, 0.25], [0.5, 0.25], [0.75, 0.25], [0.75, 0.5], [0.75, 0.75], [0.5, 0.75], [0.25, 0.75]])
-    monkeypatch.setattr(loader, "_face_loops_uv", lambda *args: ([ring], []))
-    reject = loader._patch_outside_trim
-    monkeypatch.setattr(loader, "_patch_outside_trim", lambda *args: False)
-    (reference,) = loader.load_stage(str(path))
-    monkeypatch.setattr(loader, "_patch_outside_trim", reject)
-    (candidate,) = loader.load_stage(str(path))
-    kept = {tuple(rect) for rect in candidate.prim_uv}
-    removed = [rect for rect in reference.prim_uv if tuple(rect) not in kept]
-    assert removed and kept
-    assert candidate.stats["culled_nurbs_subpatches"] == len(removed)
-    for u0, u1, v0, v1 in removed:
-        for u in np.linspace(u0, u1, 9):
-            for v in np.linspace(v0, v1, 9):
-                assert not _inside(reference, 0, u, v)
+    (prim,) = loader.load_stage(str(path), flat_tol=1e-4)  # flatness splits the dome into many patches
+    assert prim.stats["culled_nurbs_subpatches"] > 0
+    rects = prim.prim_uv
+    for u in np.linspace(0.0, 1.0, 41):
+        for v in np.linspace(0.0, 1.0, 41):
+            if _inside(prim, 0, u, v):
+                assert np.any((rects[:, 0] <= u) & (u <= rects[:, 1]) & (rects[:, 2] <= v) & (v <= rects[:, 3]))
+
+
+@wp.kernel
+def _invert_kernel(faces: lk.Faces, points: wp.array(dtype=wp.vec3d), out: wp.array(dtype=wp.vec2d)):
+    i = wp.tid()
+    out[i] = lk._invert_analytic(faces, 0, points[i])
 
 
 @pytest.mark.parametrize("major,minor", [(3.0, 1.0), (2.0, 3.0), (6224.99789464, 6500.0)])
 def test_torus_inverse_recovers_both_sheets(major, minor):
-    surface = loader.Surface(loader.TORUS, params=(major, minor))
+    """The loader's projection of edge samples onto a torus recovers both sheets of a spindle torus."""
+    surface = Surface(loader.TORUS, params=(major, minor))
     u = np.linspace(-2.9, 2.9, 37)
     v = np.linspace(0.05, 2 * np.pi - 0.05, 37)
     points = surface.evaluate(u, v)
-    uv = surface.invert(points)
+    faces = lk.Faces()
+    faces.kind = wp.array([loader.TORUS], dtype=wp.int32)
+    faces.origin = wp.zeros(1, dtype=wp.vec3d)
+    faces.x = wp.array([[1.0, 0.0, 0.0]], dtype=wp.vec3d)
+    faces.y = wp.array([[0.0, 1.0, 0.0]], dtype=wp.vec3d)
+    faces.axis = wp.array([[0.0, 0.0, 1.0]], dtype=wp.vec3d)
+    faces.params = wp.array([[major, minor]], dtype=wp.vec2d)
+    out = wp.empty(len(points), dtype=wp.vec2d)
+    wp.launch(_invert_kernel, len(points), [faces, wp.array(points, dtype=wp.vec3d), out])
+    uv = out.numpy()
     np.testing.assert_allclose(surface.evaluate(uv[:, 0], uv[:, 1]), points, rtol=1e-10, atol=1e-9)
     # Compare angles modulo a period, including the negative-radius sheet's azimuth.
     error = (uv - np.stack([u, v], axis=1) + np.pi) % (2 * np.pi) - np.pi
@@ -351,7 +385,7 @@ def test_trimmed_torus_sheet_hit_and_normal(tmp_path, monkeypatch, major, minor,
     prim.GetAttribute("brep:extent").Set([Gf.Vec3d(-(major + minor)), Gf.Vec3d(major + minor)])
     stage.GetRootLayer().Save()
     (data,) = loader.load_stage(str(path))
-    surface = data.surfaces[0]
+    surface = face_surface(data, 0)
     point = surface.evaluate(np.array([u]), np.array([v]))[0]
     # Reference normal from the parameterization's derivatives, independent of inversion.
     du = (major + minor * np.cos(v)) * np.array([-np.sin(u), np.cos(u), 0.0])

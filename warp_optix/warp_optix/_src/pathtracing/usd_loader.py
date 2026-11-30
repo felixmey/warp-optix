@@ -1499,11 +1499,11 @@ def load_scene_from_usd(
         try:
             loaded = dict(zip(keys, load_brep_prims([sources[k] for k in keys]), strict=True))
         except Exception as error:  # noqa: BLE001 - fall back to one at a time to skip bad prims
-            logger.warning("Parallel BrepArray load failed (%s); loading one at a time", error)
+            logger.warning("Batched BrepArray load failed (%s); loading one at a time", error)
             loaded = {}
             for key in keys:
                 try:
-                    loaded[key] = load_brep_prims([sources[key]], workers=1)[0]
+                    loaded[key] = load_brep_prims([sources[key]])[0]
                 except Exception as prim_error:  # noqa: BLE001
                     logger.warning("Skipping BrepArray %s: %s", sources[key].GetPath(), prim_error)
         geometries = {}

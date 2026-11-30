@@ -73,8 +73,11 @@ def main() -> int:
     args = parser.parse_args()
 
     import usd_brep  # noqa: PLC0415
+    from pxr import Usd  # noqa: PLC0415
 
     prims = brep_usd.load_stage(args.usd)
+    stage = Usd.Stage.Open(args.usd)
+    usd_prim = next(p for p in stage.Traverse() if p.GetTypeName() == "BrepArray")
     breps = usd_brep.usd.import_breps(args.usd)
     faces = [f for b in breps for f in b.faces()]
     prim = prims[0]
@@ -86,7 +89,7 @@ def main() -> int:
     for f, face in enumerate(faces):
         umin, umax, vmin, vmax = prim.face_range[f]
         uv = np.stack([rng.uniform(umin, umax, args.samples), rng.uniform(vmin, vmax, args.samples)], axis=1)
-        points = prim.surfaces[f].evaluate(uv[:, 0], uv[:, 1])
+        points = brep_usd.evaluate_faces(usd_prim, np.full(len(uv), f), uv)
         dist = np.array([face.closest_point(tuple(map(float, p)))[1] for p in points])
         diag = float(np.linalg.norm(np.ptp(points, axis=0))) + 1e-12
         truth = dist < 1e-6 * diag
