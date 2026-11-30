@@ -666,7 +666,7 @@ class BrepShell:
         self.vertices = np.ascontiguousarray(brep.proxy.points, dtype=np.float32)
         self.indices = np.ascontiguousarray(brep.proxy.indices, dtype=np.uint32)
         self.material_ids = np.ascontiguousarray(brep.material_ids[brep.proxy.tri_prim], dtype=np.uint32)
-        # Per triangle: hit group "brep_shell" (bicubic patches) or the next one, "brep_shell_generic".
+        # Per triangle: hit group "brep_shell" + 0..3 (bicubic, other degree, quadric, torus pieces).
         self.sbt_indices = brep_proxy.shell_sbt_indices(brep.prim, brep.proxy)
         self.material_id = brep.material_id
         self.tri_base = 0
@@ -1909,7 +1909,7 @@ class Scene:
                 build_input = wo.triangles(
                     geometry.d_vertices,
                     geometry.d_indices,
-                    flags=[wo.GeometryFlags.NONE, wo.GeometryFlags.NONE],
+                    flags=[wo.GeometryFlags.NONE] * 4,  # bicubic, other degree, quadric, torus (shell_sbt_indices)
                     sbt_indices=geometry.d_sbt_indices,
                     validate=False,
                 )

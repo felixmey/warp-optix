@@ -779,9 +779,10 @@ def torus_piece_hit(brep: BrepData, prim: int, shell: int, origin: wp.vec3, dire
 
 
 @wp.func
-def proxy_hit_analytic(brep: BrepData, tri: int, local_tri: int, origin: wp.vec3, direction: wp.vec3):
+def proxy_hit_analytic(brep: BrepData, tri: int, torus: bool, origin: wp.vec3, direction: wp.vec3):
     """proxy_hit for a shell around a piece of an analytic face: the nearest exact crossing of the
-    face within the piece, at or after the ray's start."""
+    face within the piece, at or after the ray's start (``torus``: the piece is a torus's, else a
+    quadric's; renderers give the two their own hit groups)."""
     prim = brep.proxy_prim[tri]
     diagnostic_add(brep, prim, 2, 1)
     shell = brep.tri_shell[tri]
@@ -791,7 +792,7 @@ def proxy_hit_analytic(brep: BrepData, tri: int, local_tri: int, origin: wp.vec3
     u = float(0.0)
     v = float(0.0)
     n = wp.vec3(0.0)
-    if (brep.prims[prim].flags >> KIND_SHIFT) == TORUS:
+    if torus:
         ok, t, u, v, n = torus_piece_hit(brep, prim, shell, origin, direction, tmin)
     else:
         ok, t, u, v, n = quadric_piece_hit(brep, prim, shell, origin, direction, tmin)

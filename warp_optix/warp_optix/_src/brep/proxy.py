@@ -807,7 +807,11 @@ def build_proxy(prim: BrepPrim, device=None) -> Proxy:
 
 
 def shell_sbt_indices(prim: BrepPrim, proxy: Proxy) -> np.ndarray:
-    """Per shell triangle, 0 for a bicubic patch's shell and 1 for another degree's: renderers
-    trace the two with separate any-hit programs (see device.proxy_hit_bezier)."""
+    """Per shell triangle, its hit group: 0 a bicubic patch's shell, 1 another degree's, 2 a piece of
+    a plane, cylinder, cone or sphere, 3 a piece of a torus (see device.proxy_hit_bezier,
+    proxy_hit_analytic): each has its own any-hit programs."""
+    kind = np.asarray(prim.prim_kind)[proxy.tri_prim]
     degree = np.asarray(prim.prim_degree)[proxy.tri_prim]
-    return np.any(degree != 3, axis=1).astype(np.uint32)
+    index = np.where(np.any(degree != 3, axis=1), 1, 0)
+    index = np.where(kind == TORUS, 3, np.where(kind != NURBS, 2, index))
+    return index.astype(np.uint32)

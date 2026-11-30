@@ -1645,6 +1645,34 @@ def _init_primary_payload() -> PrimaryPayload:
     return p
 
 
+# PrimaryPayload.material_id of an exact BRep hit recorded by a shell any-hit: its normal is the
+# world-space outward normal, the material and shading frame are still to be resolved.
+UNRESOLVED_BREP_HIT = wp.constant(wp.uint32(0xFFFFFFFE))
+
+
+@wp.func
+def _resolve_brep_payload(params: PathtraceLaunchParams, p: PrimaryPayload, direction: wp.vec3) -> PrimaryPayload:
+    """Turn a shell any-hit's recorded hit into the shared PBR payload (see _brep_hit_geometry):
+    the normal face-forwarded to the ray, a tangent frame, and the hit triangle's material."""
+    if p.material_id != UNRESOLVED_BREP_HIT or p.hit_t >= MISS_DISTANCE:
+        return p
+    out = p
+    normal = wp.normalize(p.normal)
+    if wp.dot(normal, direction) > 0.0:
+        normal = -normal
+    helper = wp.vec3(1.0, 0.0, 0.0)
+    if wp.abs(normal[0]) > 0.9:
+        helper = wp.vec3(0.0, 1.0, 0.0)
+    out.normal = normal
+    out.tangent = wp.normalize(wp.cross(helper, normal))
+    render_prim_id = int(params.instance_render_prim_ids[p.instance_id])
+    rp = params.render_primitives[render_prim_id]
+    out.material_id = wp.uint32(
+        _resolve_material_id(params, p.instance_id, render_prim_id, wp.int32(p.primitive_id), int(rp.num_indices))
+    )
+    return out
+
+
 @wp.func
 def _payload_get_hitT(p: PrimaryPayload) -> wp.float32:
     return p.hit_t
@@ -2971,6 +2999,7 @@ def _make_primary_raygen(reorder_bounces: bool, debug_views: bool = False):
             RAY_STRIDE,
             PRIMARY_RAY,
         )
+        payload = _resolve_brep_payload(params, payload, direction)
 
         hitT = _payload_get_hitT(payload)
         hit_sky = wp.bool(hitT >= MISS_DISTANCE)
@@ -3123,6 +3152,7 @@ def _make_primary_raygen(reorder_bounces: bool, debug_views: bool = False):
                 RAY_STRIDE,
                 PRIMARY_RAY,
             )
+            payload = _resolve_brep_payload(params, payload, direction)
 
         # Virtual origin for PSR depth computation (matches C++ reference).
         virtual_origin = ray_origin + org_dir * psr_hit_dist
@@ -3472,6 +3502,7 @@ def _make_primary_raygen(reorder_bounces: bool, debug_views: bool = False):
                 PRIMARY_RAY,
             )
 
+            sec_payload = _resolve_brep_payload(params, sec_payload, sec_direction)
             t_sec = _payload_get_hitT(sec_payload)
             sphere_hit = _intersect_sphere_lights(params, sec_origin, sec_direction, t_sec)
             if sphere_hit.pdf > 0.0:
@@ -4241,18 +4272,25 @@ def _brep_shell_generic_hit(params: PathtraceLaunchParams):
     primitive_id = int(wp.optix_get_primitive_index())
     rp = params.render_primitives[int(params.instance_render_prim_ids[inst_id])]
     tri = int(rp.vertex_buffer.position_offset) + primitive_id
-    if wp.static(brep_device.ANALYTIC_SHELLS):
-        # EXPERIMENT: analytic face pieces share this hit group.
-        if (params.brep.prims[int(params.brep.proxy_prim[tri])].flags >> brep_device.KIND_SHIFT) != brep_device.NURBS:
-            return brep_device.proxy_hit_analytic(
-                params.brep, tri, primitive_id, wp.optix_get_object_ray_origin(), wp.optix_get_object_ray_direction()
-            )
     return brep_device.proxy_hit_bezier(
         params.brep,
         tri,
         wp.optix_get_triangle_barycentrics(),
         wp.optix_get_object_ray_origin(),
         wp.optix_get_object_ray_direction(),
+    )
+
+
+@wp.func
+def _brep_shell_analytic_hit(params: PathtraceLaunchParams, torus: bool):
+    """The exact crossing behind a shell triangle around a piece of an analytic face (hit groups
+    "brep_shell_quadric", "brep_shell_torus")."""
+    inst_id = int(wp.optix_get_instance_id())
+    primitive_id = int(wp.optix_get_primitive_index())
+    rp = params.render_primitives[int(params.instance_render_prim_ids[inst_id])]
+    tri = int(rp.vertex_buffer.position_offset) + primitive_id
+    return brep_device.proxy_hit_analytic(
+        params.brep, tri, torus, wp.optix_get_object_ray_origin(), wp.optix_get_object_ray_direction()
     )
 
 
@@ -4337,14 +4375,25 @@ def _brep_shell_record(
             wp.optix_ignore_intersection()
             return
     if hit_t < wp.optix_uint32_as_float(wp.optix_get_payload(0)):
-        inst_id = int(wp.optix_get_instance_id())
-        primitive_id = int(wp.optix_get_primitive_index())
-        geo, front_face = _brep_hit_geometry(
-            params, inst_id, primitive_id, u, v, n_obj, wp.optix_get_world_ray_direction()
-        )
+        # Only what identifies the hit: the raygen resolves its shading frame and material once,
+        # after traversal (_resolve_brep_payload), instead of for every nearer exact hit found.
+        outward = wp.optix_transform_normal_object_to_world(n_obj)
+        front_face = wp.uint32(1) if wp.dot(outward, wp.optix_get_world_ray_direction()) < 0.0 else wp.uint32(0)
         if front_face == FACE_BACK and _brep_shell_closed(params):
             front_face = FACE_SOLID_INSIDE
-        _write_primary_payload(geo, wp.int32(inst_id), wp.int32(primitive_id), front_face, u, v, hit_t)
+        payload = PrimaryPayload()
+        payload.hit_t = hit_t
+        payload.normal = outward
+        payload.tangent = wp.vec3(0.0)
+        payload.uv = wp.vec2(u, v)
+        payload.material_id = UNRESOLVED_BREP_HIT
+        payload.bitangent_sign = 1.0
+        payload.instance_id = wp.int32(wp.optix_get_instance_id())
+        payload.front_face = front_face
+        payload.primitive_id = wp.uint32(wp.optix_get_primitive_index())
+        payload.barycentrics = wp.vec3(0.0, u, v)
+        payload.uv1 = wp.vec2(u, v)
+        wp.optix_store_payload(payload)
     if keep_searching:
         wp.optix_ignore_intersection()
 
@@ -4638,7 +4687,49 @@ def _make_brep_programs(debug_views: bool) -> dict:
             return
         _secondary_any_hit(params, True)
 
+    def _analytic_shell_programs(torus: bool):
+        @wo.kernel(kind=wo.ProgramKind.ANY_HIT)
+        @wp.kernel(module="unique")
+        def brep_shell_analytic_any_hit(params: PathtraceLaunchParams):
+            """brep_shell_any_hit for the shells around pieces of analytic faces."""
+            if wp.static(debug_views):
+                if (params.flags & FLAGS_SHOW_BREP_SHELLS) != wp.uint32(0):
+                    _brep_shell_record_facet(params)
+                    return
+            behind = _brep_shell_behind_hit(params)
+            if wp.static(brep_device.DIAGNOSTICS):
+                _count_shell_callback(params, False, behind)
+            if behind:
+                return
+            ok, hit_t, u, v, n_obj, face, keep_searching = _brep_shell_analytic_hit(params, wp.static(torus))
+            _brep_shell_record(params, ok, hit_t, u, v, n_obj, face, keep_searching)
+
+        @wo.kernel(kind=wo.ProgramKind.ANY_HIT)
+        @wp.kernel(module="unique")
+        def brep_shell_analytic_secondary_any_hit(params: PathtraceLaunchParams):
+            """brep_shell_secondary_any_hit for the shells around pieces of analytic faces."""
+            if wp.static(debug_views):
+                if (params.flags & FLAGS_SHOW_BREP_SHELLS) != wp.uint32(0):
+                    _secondary_any_hit(params, True)
+                    return
+            if wp.static(brep_device.DIAGNOSTICS):
+                _count_shell_callback(params, True, False)
+            ok, hit_t, u, v, n_obj, face, keep_searching = _brep_shell_analytic_hit(params, wp.static(torus))
+            if not ok:
+                wp.optix_ignore_intersection()
+                return
+            _secondary_any_hit(params, True)
+
+        return brep_shell_analytic_any_hit, brep_shell_analytic_secondary_any_hit
+
+    quadric_any_hit, quadric_secondary_any_hit = _analytic_shell_programs(False)
+    torus_any_hit, torus_secondary_any_hit = _analytic_shell_programs(True)
+
     return {
+        "shell_quadric_any_hit": quadric_any_hit,
+        "shell_quadric_secondary_any_hit": quadric_secondary_any_hit,
+        "shell_torus_any_hit": torus_any_hit,
+        "shell_torus_secondary_any_hit": torus_secondary_any_hit,
         "intersection": brep_intersection,
         "opaque_intersection": brep_opaque_intersection,
         "curved_intersection": brep_curved_intersection,
@@ -4698,6 +4789,15 @@ def _make_sbt(debug_views: bool) -> wo.SbtLayout:
             "brep_shell_generic": {
                 "primary": wo.HitGroup(brep_shell_closest_hit, brep["shell_generic_any_hit"]),
                 "secondary": wo.HitGroup(secondary_closest_hit, brep["shell_generic_secondary_any_hit"]),
+            },
+            # SBT indices 2 and 3: shells around pieces of analytic faces (quadrics, tori).
+            "brep_shell_quadric": {
+                "primary": wo.HitGroup(brep_shell_closest_hit, brep["shell_quadric_any_hit"]),
+                "secondary": wo.HitGroup(secondary_closest_hit, brep["shell_quadric_secondary_any_hit"]),
+            },
+            "brep_shell_torus": {
+                "primary": wo.HitGroup(brep_shell_closest_hit, brep["shell_torus_any_hit"]),
+                "secondary": wo.HitGroup(secondary_closest_hit, brep["shell_torus_secondary_any_hit"]),
             },
         },
     )
