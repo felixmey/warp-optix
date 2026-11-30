@@ -726,6 +726,25 @@ def test_elongated_patches_split_exactly():
             np.testing.assert_allclose(evaluate(net, a, b), evaluate(pw, (u - 2.0) / 2.0, v - 10.0), atol=1e-9)
 
 
+def test_parallel_load_matches_in_process_load(tmp_path, monkeypatch):
+    """Worker processes (pulling face-range tasks) load prims exactly like the in-process loader."""
+    import dataclasses  # noqa: PLC0415
+
+    _write_holed_plate(tmp_path / "plate.usda")
+    _write_nurbs_dome(tmp_path / "dome.usda")
+    sphere = _write_sphere_brep(tmp_path / "half.usda", trimmed=True)
+    stages = [Usd.Stage.Open(str(tmp_path / "plate.usda")), Usd.Stage.Open(str(tmp_path / "dome.usda")), sphere]
+    prims = [stage.GetPrimAtPath(path) for stage, path in zip(stages, ("/Plate", "/Dome", "/Ball"), strict=True)]
+    serial = loader.load_brep_prims(prims, workers=1)
+    monkeypatch.setattr(loader, "PARALLEL_MIN_COST", 0)
+    parallel = loader.load_brep_prims(prims, workers=2)
+    for a, b in zip(serial, parallel, strict=True):
+        for f in dataclasses.fields(a):
+            u, v = getattr(a, f.name), getattr(b, f.name)
+            if isinstance(u, np.ndarray):
+                np.testing.assert_array_equal(u, v, err_msg=f.name)
+
+
 def test_tori_get_their_own_intersection_program():
     from warp_optix._src.pathtracing.scene import brep_sbt_indices  # noqa: PLC0415
 

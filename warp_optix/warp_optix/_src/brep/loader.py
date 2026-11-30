@@ -1285,14 +1285,21 @@ def _load_snapshot(snapshot: PrimSnapshot, options: dict, faces=None) -> BrepPri
 
 
 def _worker_main() -> None:
-    """Subprocess entry: pickled (snapshots, tasks, options) on stdin -> partial BrepPrims on stdout."""
+    """Subprocess entry: pickled options, then (prim, face range, snapshot or None) tasks on stdin,
+    each answered with the partial BrepPrim on stdout; None ends the session. A prim's snapshot
+    comes with the first task that needs it."""
     import pickle  # noqa: PLC0415
     import sys  # noqa: PLC0415
 
-    blobs, tasks, options = pickle.load(sys.stdin.buffer)
-    snapshots = [pickle.loads(blob) for blob in blobs]  # pickled once by the parent, shared
-    results = [_strip_partial(_load_snapshot(snapshots[i], options, faces)) for i, faces in tasks]
-    pickle.dump(results, sys.stdout.buffer, protocol=pickle.HIGHEST_PROTOCOL)
+    source, sink = sys.stdin.buffer, sys.stdout.buffer
+    options = pickle.load(source)
+    snapshots = {}
+    while (task := pickle.load(source)) is not None:
+        i, faces, blob = task
+        if blob is not None:
+            snapshots[i] = pickle.loads(blob)
+        pickle.dump(_strip_partial(_load_snapshot(snapshots[i], options, faces)), sink, pickle.HIGHEST_PROTOCOL)
+        sink.flush()
 
 
 _SHARED_FACE_FIELDS = ("face_kind", "face_origin", "face_x", "face_y", "face_axis", "face_params", "face_range")
@@ -1312,6 +1319,10 @@ def _strip_partial(part: BrepPrim) -> BrepPrim:
     return dataclasses.replace(part, **changes)
 
 
+# Below this estimated cost (analytic faces + 8 x NURBS faces) loading in-process beats starting workers.
+PARALLEL_MIN_COST = 4000
+
+
 def load_brep_prims(prims, *, workers: int | None = None, **options) -> list[BrepPrim]:
     """Load several BrepArray prims (in object space), in parallel processes when worthwhile.
 
@@ -1326,54 +1337,92 @@ def load_brep_prims(prims, *, workers: int | None = None, **options) -> list[Bre
     import sys  # noqa: PLC0415
 
     snapshots = [PrimSnapshot(prim) for prim in prims]
-    sizes = [len(snap.values.get("face:surfaceType", ())) for snap in snapshots]
+    # Estimated cost per face: a NURBS face (Bezier extraction, pcurve sampling, more trim chords)
+    # takes about 8x an analytic one (eps_assembly: ~9 ms vs ~1 ms).
+    costs = [
+        np.where(np.asarray(snap.values.get("face:surfaceType", []), dtype=object) == "BrepSurfaceNurbAPI", 8, 1)
+        for snap in snapshots
+    ]
+    total = sum(int(c.sum()) for c in costs)
     workers = workers or os.cpu_count() or 1
-    if workers <= 1 or sum(sizes) < 2000:
+    if workers <= 1 or total < PARALLEL_MIN_COST:
         return [_load_snapshot(snapshot, options) for snapshot in snapshots]
-    # Tasks are whole prims or face ranges of big ones, balanced across workers by face count.
-    # A face range still parses its whole prim, so a big prim gets one range per worker.
-    chunk = max(1000, -(-max(sizes) // workers), sum(sizes) // (3 * workers))
+    # Tasks are whole prims or face ranges of big ones, about six per worker by estimated cost,
+    # handed out largest first to whichever worker is free (estimates are off by up to 60%). A face
+    # range parses its whole prim, but that is cheap (~30 ms for 4k faces) next to loading the faces:
+    # one big prim must not set the wall time.
+    target = max(1, total // (6 * workers))
     tasks = []
-    for i, size in enumerate(sizes):
-        if size <= chunk:
-            tasks.append((size, i, None))
-        else:
-            tasks += [(min(chunk, size - f0), i, (f0, min(size, f0 + chunk))) for f0 in range(0, size, chunk)]
-    workers = min(workers, len(tasks))
-    assigned: list[list] = [[] for _ in range(workers)]
-    loads = [0] * workers
-    for size, i, faces in sorted(tasks, key=lambda t: -t[0]):
-        k = loads.index(min(loads))
-        assigned[k].append((i, faces))
-        loads[k] += size + 1
-    command = [sys.executable, "-c", "from warp_optix._src.brep.loader import _worker_main; _worker_main()"]
+    for i, cost in enumerate(costs):
+        weight = int(cost.sum())
+        if weight <= target:
+            tasks.append((weight, i, None))
+            continue
+        cuts = np.searchsorted(np.cumsum(cost), np.arange(target, weight, target), side="right")
+        bounds = [0, *np.unique(cuts[(cuts > 0) & (cuts < len(cost))]).tolist(), len(cost)]
+        tasks += [(int(cost[f0:f1].sum()), i, (f0, f1)) for f0, f1 in zip(bounds[:-1], bounds[1:])]
+    tasks.sort(key=lambda t: -t[0])
+    # Workers run this file as a module of that name (pickled classes resolve to it) without
+    # importing the warp_optix package: Warp's import alone takes 0.4 s, 3.4 s when 20 start at once.
+    boot = (
+        "import importlib.util, sys; "
+        f"spec = importlib.util.spec_from_file_location({__name__!r}, sys.argv[1]); "
+        "module = importlib.util.module_from_spec(spec); sys.modules[spec.name] = module; "
+        "spec.loader.exec_module(module); module._worker_main()"
+    )
     # One math thread per worker: NumPy's BLAS/OpenMP pools would oversubscribe the cores otherwise.
-    env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
-    blobs: dict[int, bytes] = {}
-    jobs = []
-    for work in assigned:
-        needed = sorted({i for i, _ in work})
-        local = {i: n for n, i in enumerate(needed)}
-        for i in needed:
-            if i not in blobs:
-                blobs[i] = pickle.dumps(snapshots[i], protocol=pickle.HIGHEST_PROTOCOL)
-        payload = pickle.dumps(([blobs[i] for i in needed], [(local[i], f) for i, f in work], options))
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
-        jobs.append((work, process, payload))
+    # No CUDA either: workers run Warp kernels on the CPU only (CUDA init per process is 0.2 s).
+    env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", CUDA_VISIBLE_DEVICES="")
+    env.setdefault("WARP_QUIET", "1")
+    command = [sys.executable, "-c", boot, __file__]
+    processes = [
+        subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+        for _ in range(min(workers, len(tasks)))
+    ]
+    import threading  # noqa: PLC0415
     from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
 
-    # Talk to all workers at once (I/O threads): communicate() feeds stdin and drains stdout
-    # without deadlocking on full pipes, and a worker only starts once it has its input.
-    with ThreadPoolExecutor(len(jobs)) as io:
-        outputs = list(io.map(lambda job: job[1].communicate(job[2])[0], jobs))
-    partials: list[list] = [[] for _ in snapshots]
-    for (work, process, _), output in zip(jobs, outputs, strict=True):
-        if process.returncode != 0:
+    lock = threading.Lock()
+    blobs: dict[int, bytes] = {}
+
+    def blob(i: int) -> bytes:
+        with lock:
+            if i not in blobs:
+                blobs[i] = pickle.dumps(snapshots[i], protocol=pickle.HIGHEST_PROTOCOL)
+            return blobs[i]
+
+    def drive(process) -> list:
+        """Feed one worker tasks until none are left (an I/O thread; pickling releases the GIL
+        rarely, but the workers do the work)."""
+        sent, done = set(), []
+        try:
+            pickle.dump(options, process.stdin, pickle.HIGHEST_PROTOCOL)
+            while True:
+                with lock:
+                    task = tasks.pop(0) if tasks else None
+                if task is None:
+                    break
+                _, i, faces = task
+                pickle.dump((i, faces, None if i in sent else blob(i)), process.stdin, pickle.HIGHEST_PROTOCOL)
+                process.stdin.flush()
+                sent.add(i)
+                done.append((i, pickle.load(process.stdout)))
+            pickle.dump(None, process.stdin)
+            process.stdin.close()
+        except (EOFError, BrokenPipeError, OSError) as error:
+            process.kill()
+            raise RuntimeError(f"BrepArray loader worker failed ({error})") from error
+        if process.wait() != 0:
             raise RuntimeError(f"BrepArray loader worker failed with exit code {process.returncode}")
-        for (i, _), part in zip(work, pickle.loads(output), strict=True):
+        return done
+
+    with ThreadPoolExecutor(len(processes)) as io:
+        finished = list(io.map(drive, processes))
+    partials: list[list] = [[] for _ in snapshots]
+    for done in finished:
+        for i, part in done:
             partials[i].append(part)
-    results = [_merge_partials(parts) for parts in partials]
-    return results
+    return [_merge_partials(parts) for parts in partials]
 
 
 def load_stage(path: str, **options) -> list[BrepPrim]:
