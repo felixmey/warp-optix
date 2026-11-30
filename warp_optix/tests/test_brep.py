@@ -726,6 +726,52 @@ def test_elongated_patches_split_exactly():
             np.testing.assert_allclose(evaluate(net, a, b), evaluate(pw, (u - 2.0) / 2.0, v - 10.0), atol=1e-9)
 
 
+def _random_curves(rng, count, dim):
+    curves = []
+    for _ in range(count):
+        order = int(rng.integers(2, 8))
+        n = int(rng.integers(order, order + 9))
+        inner = np.sort(rng.uniform(0.0, 3.0, n - order))
+        if len(inner) > 2:
+            inner[1] = inner[0]  # a repeated knot
+        knots = np.concatenate([np.zeros(order), inner, np.full(order, 3.0)])
+        curves.append(loader.NurbsCurve(rng.normal(size=(n, dim)), rng.uniform(0.5, 2.0, n), knots, order))
+    return curves
+
+
+def test_batched_curve_evaluation_matches_each_curve():
+    rng = np.random.default_rng(11)
+    curves = _random_curves(rng, 40, 2) + _random_curves(rng, 20, 3)
+    params = [np.linspace(-0.1, 3.1, int(rng.integers(3, 60))) for _ in curves]
+    for curve, t, got in zip(curves, params, loader.evaluate_curves(curves, params, max_cells=64)):
+        np.testing.assert_array_equal(got, curve.evaluate(t))
+
+
+def test_pcurve_samples_match_each_curve():
+    """The loader samples a prim's trim curves in one Warp CPU kernel launch, exactly as
+    NurbsCurve.evaluate at np.linspace over the domain (2n + 1 samples) would."""
+    rng = np.random.default_rng(12)
+    curves = _random_curves(rng, 50, 2)
+    counts = np.array([len(c.points) for c in curves])
+    orders = np.array([c.order for c in curves])
+    counts[7] = orders[7] = 0  # an edge use without a pcurve
+    kept = [c for i, c in enumerate(curves) if i != 7]
+    packed = loader._Packed(
+        counts,
+        orders,
+        np.concatenate([c.points for c in kept]),
+        np.concatenate([c.knots for c in kept]),
+        np.concatenate([c.weights for c in kept]),
+    )
+    prim_data = {"uv_curves": packed, "samples_per_span": 6}
+    samples = loader._sample_pcurves(prim_data, 0, len(curves))
+    assert 7 not in samples and len(samples) == len(curves) - 1
+    for eu, uv in samples.items():
+        curve = packed.curve(eu)
+        n = max(8, 6 * curve.spans() * (curve.order - 1))
+        np.testing.assert_array_equal(uv, curve.evaluate(np.linspace(*curve.domain, 2 * n + 1)))
+
+
 def test_parallel_load_matches_in_process_load(tmp_path, monkeypatch):
     """Worker processes (pulling face-range tasks) load prims exactly like the in-process loader."""
     import dataclasses  # noqa: PLC0415

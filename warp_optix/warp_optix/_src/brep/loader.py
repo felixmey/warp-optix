@@ -129,6 +129,74 @@ class NurbsCurve:
         return np.einsum("mk,mkd->md", w, self.points[idx]) / w.sum(axis=1, keepdims=True)
 
 
+def evaluate_curves(curves: list[NurbsCurve], params: list[np.ndarray], max_cells: int = 1 << 16) -> list[np.ndarray]:
+    """NurbsCurve.evaluate of many curves at once, with the same arithmetic (identical results).
+
+    Per call, Python overhead dominates curves of a few dozen samples (a prim's trim curves:
+    100k+ calls); here one pass of Cox-de Boor runs per (order, dimension) group, each curve's
+    knots in a row padded with +inf (binary-searched per sample for the span)."""
+    out: list = [None] * len(curves)
+    groups: dict = {}
+    for i, curve in enumerate(curves):
+        groups.setdefault((curve.order, curve.points.shape[1]), []).append(i)
+    for (order, _dim), ids in groups.items():
+        # Curves by knot count, in chunks that bound the padded knot table (rows x longest row).
+        ids = sorted(ids, key=lambda i: len(curves[i].knots))
+        start = 0
+        while start < len(ids):
+            end = start + 1
+            while end < len(ids) and (end + 1 - start) * len(curves[ids[end]].knots) <= max_cells:
+                end += 1
+            _evaluate_group(
+                [curves[i] for i in ids[start:end]], [params[i] for i in ids[start:end]], order, out, ids[start:end]
+            )
+            start = end
+    return out
+
+
+def _evaluate_group(curves, params, order, out, ids):
+    p = order - 1
+    n = np.array([len(c.points) for c in curves])
+    knots = np.full((len(curves), int((n + order).max())), np.inf)
+    for r, c in enumerate(curves):
+        knots[r, : len(c.knots)] = c.knots
+    counts = np.array([len(t) for t in params])
+    cid = np.repeat(np.arange(len(curves)), counts)
+    t = np.clip(np.concatenate(params).astype(np.float64), knots[cid, p], knots[cid, n[cid]])
+    # The first knot greater than t, per sample: a binary search in its curve's (padded) row.
+    lo = np.zeros(len(t), np.int64)
+    hi = np.full(len(t), knots.shape[1], np.int64)
+    while np.any(lo < hi):
+        mid = (lo + hi) // 2
+        above = knots[cid, np.minimum(mid, knots.shape[1] - 1)] > t
+        hi = np.where(above & (lo < hi), mid, hi)
+        lo = np.where(~above & (lo < hi), mid + 1, lo)
+    span = np.clip(lo - 1, p, n[cid] - 1)
+    m = len(t)
+    basis = np.zeros((m, p + 1))
+    basis[:, 0] = 1.0
+    left = np.zeros((m, p + 1))
+    right = np.zeros((m, p + 1))
+    for j in range(1, p + 1):
+        left[:, j] = t - knots[cid, span + 1 - j]
+        right[:, j] = knots[cid, span + j] - t
+        saved = np.zeros(m)
+        for r in range(j):
+            denom = right[:, r + 1] + left[:, j - r]
+            temp = np.divide(basis[:, r], denom, out=np.zeros(m), where=denom != 0.0)
+            basis[:, r] = saved + right[:, r + 1] * temp
+            saved = left[:, j - r] * temp
+        basis[:, j] = saved
+    offsets = np.concatenate([[0], np.cumsum(n)])[:-1]
+    points = np.concatenate([c.points for c in curves])
+    weights = np.concatenate([c.weights for c in curves])
+    idx = (offsets[cid] + span - p)[:, None] + np.arange(p + 1)[None, :]
+    w = weights[idx] * basis
+    values = np.einsum("mk,mkd->md", w, points[idx]) / w.sum(axis=1, keepdims=True)
+    for i, piece in zip(ids, np.split(values, np.cumsum(counts)[:-1]), strict=True):
+        out[i] = piece
+
+
 @dataclass
 class NurbsSurface:
     points: np.ndarray  # (nu, nv, 3), row-major with U as rows
@@ -153,8 +221,12 @@ class NurbsSurface:
     def evaluate(self, u: np.ndarray, v: np.ndarray, ders: bool = False):
         p, q = self.uorder - 1, self.vorder - 1
         nu, nv = self.weights.shape
-        su, bu, dbu = _basis(self.uknots, p, nu, u, ders=True)
-        sv, bv, dbv = _basis(self.vknots, q, nv, v, ders=True)
+        if not ders:
+            su, bu = _basis(self.uknots, p, nu, u)
+            sv, bv = _basis(self.vknots, q, nv, v)
+        else:
+            su, bu, dbu = _basis(self.uknots, p, nu, u, ders=True)
+            sv, bv, dbv = _basis(self.vknots, q, nv, v, ders=True)
         iu = su[:, None] - p + np.arange(p + 1)[None, :]
         iv = sv[:, None] - q + np.arange(q + 1)[None, :]
         w = self.weights[iu[:, :, None], iv[:, None, :]]  # (m, p+1, q+1)
@@ -340,17 +412,16 @@ class Surface:
         s = self.nurbs
         u0, u1, v0, v1 = s.domain
         size = float(np.ptp(s.points.reshape(-1, 3), axis=0).max()) or 1.0
+        # Opposite boundaries at 9 points each, in one evaluation: u0 vs u1 along v, v0 vs v1 along u.
         t = np.linspace(0.0, 1.0, 9)
-        pu = 0.0
-        a = s.evaluate(np.full(9, u0), v0 + t * (v1 - v0))
-        b = s.evaluate(np.full(9, u1), v0 + t * (v1 - v0))
-        if np.max(np.linalg.norm(a - b, axis=1)) < 1e-6 * size:
-            pu = u1 - u0
-        pv = 0.0
-        a = s.evaluate(u0 + t * (u1 - u0), np.full(9, v0))
-        b = s.evaluate(u0 + t * (u1 - u0), np.full(9, v1))
-        if np.max(np.linalg.norm(a - b, axis=1)) < 1e-6 * size:
-            pv = v1 - v0
+        su, sv = u0 + t * (u1 - u0), v0 + t * (v1 - v0)
+        ends = s.evaluate(
+            np.concatenate([np.full(9, u0), np.full(9, u1), su, su]),
+            np.concatenate([sv, sv, np.full(9, v0), np.full(9, v1)]),
+        ).reshape(4, 9, 3)
+        gap = np.linalg.norm(ends[[0, 2]] - ends[[1, 3]], axis=2).max(axis=1)
+        pu = u1 - u0 if gap[0] < 1e-6 * size else 0.0
+        pv = v1 - v0 if gap[1] < 1e-6 * size else 0.0
         return pu, pv
 
     def evaluate(self, u: np.ndarray, v: np.ndarray) -> np.ndarray:
@@ -596,6 +667,177 @@ def _solids_closed(kinds, solid, loop_off, eu_off, eu_edge) -> bool:
     return bool(np.all(used % 2 == 0))
 
 
+_CURVE_KERNEL = None
+MAX_KERNEL_ORDER = 8
+
+
+def _curve_kernel():
+    """A Warp CPU kernel evaluating NURBS curve samples (built on first use, so importing this
+    module needs only NumPy: loader workers run it without the warp_optix package)."""
+    global _CURVE_KERNEL  # noqa: PLW0603
+    if _CURVE_KERNEL is not None:
+        return _CURVE_KERNEL
+    import os  # noqa: PLC0415
+
+    import warp as wp  # noqa: PLC0415
+
+    if os.environ.get("CUDA_VISIBLE_DEVICES") == "" and wp._src.context.runtime is None:
+        # A loader worker (no GPU on purpose): Warp's CUDA driver probe reports the missing device
+        # on stderr natively. Silence that one message.
+        saved = os.dup(2)
+        try:
+            with open(os.devnull, "w") as null:
+                os.dup2(null.fileno(), 2)
+                wp.init()
+        finally:
+            os.dup2(saved, 2)
+            os.close(saved)
+
+    order_max = MAX_KERNEL_ORDER
+    vec_order = wp.types.vector(length=order_max, dtype=wp.float64)
+
+    def evaluate(
+        curve_of: wp.array(dtype=wp.int32),
+        params: wp.array(dtype=wp.float64),
+        orders: wp.array(dtype=wp.int32),
+        counts: wp.array(dtype=wp.int32),
+        knot_off: wp.array(dtype=wp.int32),
+        cv_off: wp.array(dtype=wp.int32),
+        knots: wp.array(dtype=wp.float64),
+        points: wp.array2d(dtype=wp.float64),
+        weights: wp.array(dtype=wp.float64),
+        out: wp.array2d(dtype=wp.float64),
+    ):
+        """One sample of one curve: NurbsCurve.evaluate's span search, Cox-de Boor and rational sum."""
+        i = wp.tid()
+        c = curve_of[i]
+        k = orders[c]
+        p = k - 1
+        n = counts[c]
+        ko = knot_off[c]
+        t = wp.clamp(params[i], knots[ko + p], knots[ko + n])
+        # span: the last knot index with knots[span] <= t (searchsorted right - 1), in [p, n - 1]
+        lo = int(0)
+        hi = n + k
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if knots[ko + mid] > t:
+                hi = mid
+            else:
+                lo = mid + 1
+        span = wp.clamp(lo - 1, p, n - 1)
+        basis = vec_order()
+        left = vec_order()
+        right = vec_order()
+        basis[0] = wp.float64(1.0)
+        for j in range(1, k):
+            left[j] = t - knots[ko + span + 1 - j]
+            right[j] = knots[ko + span + j] - t
+            saved = wp.float64(0.0)
+            for r in range(j):
+                denom = right[r + 1] + left[j - r]
+                temp = wp.float64(0.0)
+                if denom != wp.float64(0.0):
+                    temp = basis[r] / denom
+                basis[r] = saved + right[r + 1] * temp
+                saved = left[j - r] * temp
+            basis[j] = saved
+        first = cv_off[c] + span - p
+        total = wp.float64(0.0)
+        for d in range(out.shape[1]):
+            out[i, d] = wp.float64(0.0)
+        for r in range(k):
+            w = weights[first + r] * basis[r]
+            total += w
+            for d in range(out.shape[1]):
+                out[i, d] += w * points[first + r, d]
+        for d in range(out.shape[1]):
+            out[i, d] = out[i, d] / total
+
+    _CURVE_KERNEL = wp.kernel(evaluate, enable_backward=False, module="unique")
+    return _CURVE_KERNEL
+
+
+def _evaluate_packed_kernel(packed, uses: np.ndarray, cid: np.ndarray, t: np.ndarray) -> np.ndarray | None:
+    """Samples ``t`` of the packed curves ``uses[cid]`` on Warp's CPU device (NurbsCurve.evaluate's
+    arithmetic: identical results); None if Warp is unavailable or an order is beyond the kernel."""
+    if int(packed.orders[uses].max()) > MAX_KERNEL_ORDER:
+        return None
+    try:
+        import warp as wp  # noqa: PLC0415
+
+        kernel = _curve_kernel()
+    except ImportError:
+        return None
+    cvs = np.asarray(packed.cvs, np.float64)
+    weights = np.asarray(packed.weights, np.float64)
+    if len(weights) != len(cvs):
+        weights = np.ones(len(cvs))
+    out = wp.empty((len(t), cvs.shape[1]), dtype=wp.float64, device="cpu")
+
+    def arr(values, dtype):
+        return wp.array(np.ascontiguousarray(values), dtype=dtype, device="cpu")
+
+    wp.launch(
+        kernel,
+        dim=len(t),
+        inputs=[
+            arr(cid.astype(np.int32), wp.int32),
+            arr(t, wp.float64),
+            arr(packed.orders[uses].astype(np.int32), wp.int32),
+            arr(packed.counts[uses].astype(np.int32), wp.int32),
+            arr(packed.knot_offsets[uses].astype(np.int32), wp.int32),
+            arr(packed.cv_offsets[uses].astype(np.int32), wp.int32),
+            arr(np.asarray(packed.knots, np.float64), wp.float64),
+            arr(cvs, wp.float64),
+            arr(weights, wp.float64),
+        ],
+        outputs=[out],
+        device="cpu",
+    )
+    return out.numpy()
+
+
+def _sample_pcurves(prim_data, first: int, end: int) -> dict:
+    """Dense samples (vertices interleaved with chord midpoints) of the trim curves (pcurves) of
+    edge uses [first, end), as NurbsCurve.evaluate at np.linspace(domain, 2n + 1) would give them
+    (n = samples per span x spans x degree, at least 8): edge use -> (2n + 1, 2) UV points.
+
+    Counts and parameters come vectorized from the packed curve arrays and the curves are
+    evaluated in one Warp CPU kernel launch: per curve, Python would cost more than the samples."""
+    packed = prim_data["uv_curves"]
+    if packed is None or end <= first:
+        return {}
+    uses = np.arange(int(first), int(end))
+    n = packed.counts[uses].astype(np.int64)
+    k = packed.orders[uses].astype(np.int64)
+    valid = (n > 0) & (k > 0)
+    uses, n, k = uses[valid], n[valid], k[valid]
+    if not len(uses):
+        return {}
+    p = k - 1
+    kof = packed.knot_offsets[uses]
+    knots = np.asarray(packed.knots, np.float64)
+    lo, hi = knots[kof + p], knots[kof + n]
+    # Spans: the increasing knot intervals within the domain (NurbsCurve.spans), at least 1.
+    length = n - p  # intervals [p, n)
+    owner = np.repeat(np.arange(len(uses)), length)
+    j = np.arange(length.sum()) - np.repeat(np.cumsum(length) - length, length) + np.repeat(kof + p, length)
+    spans = np.maximum(1, np.bincount(owner, weights=knots[j + 1] > knots[j], minlength=len(uses)).astype(np.int64))
+    m = 2 * np.maximum(8, prim_data["samples_per_span"] * spans * p) + 1
+    # np.linspace(lo, hi, m): i * step + lo, the last sample exactly hi.
+    cid = np.repeat(np.arange(len(uses)), m)
+    i = np.arange(m.sum()) - np.repeat(np.cumsum(m) - m, m)
+    step = (hi - lo) / (m - 1)
+    t = i * step[cid] + lo[cid]
+    t[np.cumsum(m) - 1] = hi
+    values = _evaluate_packed_kernel(packed, uses, cid, t)
+    if values is None:  # no Warp, or an order beyond the kernel's
+        curves = [packed.curve(int(eu)) for eu in uses]
+        values = np.concatenate(evaluate_curves(curves, np.split(t, np.cumsum(m)[:-1])))
+    return dict(zip(uses.tolist(), np.split(values, np.cumsum(m)[:-1]), strict=True))
+
+
 def _face_loops_uv(prim_data, surface: Surface, face_rng, loop_list, period) -> tuple[list, list]:
     """Return (closed polylines, open polylines) in UV for a face's loops.
 
@@ -628,9 +870,7 @@ def _face_loops_uv(prim_data, surface: Surface, face_rng, loop_list, period) -> 
                 uv[1::2] = 0.5 * (corners[:-1] + corners[1:])
                 stats["pcurve_edgeuses"] = stats.get("pcurve_edgeuses", 0) + 1
             elif curve is not None:
-                n = max(8, prim_data["samples_per_span"] * curve.spans() * (curve.order - 1))
-                a, b = curve.domain
-                uv = curve.evaluate(np.linspace(a, b, 2 * n + 1))
+                uv = prim_data["pcurve_samples"][eu].copy()
                 stats["pcurve_edgeuses"] = stats.get("pcurve_edgeuses", 0) + 1
             else:
                 pts = _sample_edge_3d(prim_data, int(eu_edge[eu]))
@@ -1006,6 +1246,10 @@ def load_brep_prim(
 
     loop_off = np.concatenate([[0], np.cumsum(loop_count)]).astype(np.int64)
     eu_off = np.concatenate([[0], np.cumsum(eu_count)]).astype(np.int64)
+    owned = range(*faces) if faces is not None else range(nfaces)
+    prim_data["pcurve_samples"] = _sample_pcurves(
+        prim_data, eu_off[loop_off[owned.start]], eu_off[loop_off[owned.stop]]
+    )
 
     face_period = np.zeros((nfaces, 2))
     face_flags = np.zeros(nfaces, dtype=np.int32)
@@ -1015,7 +1259,6 @@ def load_brep_prim(
     slab_total = 0
     seg_base = 0
     patch_trims = {}
-    owned = range(*faces) if faces is not None else range(nfaces)
     plane_outlines = {}
     all_verticals = []
     face_flags[flip] |= FLAG_FLIP
@@ -1362,6 +1605,12 @@ def load_brep_prims(prims, *, workers: int | None = None, **options) -> list[Bre
         bounds = [0, *np.unique(cuts[(cuts > 0) & (cuts < len(cost))]).tolist(), len(cost)]
         tasks += [(int(cost[f0:f1].sum()), i, (f0, f1)) for f0, f1 in zip(bounds[:-1], bounds[1:])]
     tasks.sort(key=lambda t: -t[0])
+    try:  # build the workers' kernel once, so they only load it from Warp's cache
+        import warp as wp  # noqa: PLC0415
+
+        wp.load_module(_curve_kernel().module, device="cpu")
+    except ImportError:
+        pass
     # Workers run this file as a module of that name (pickled classes resolve to it) without
     # importing the warp_optix package: Warp's import alone takes 0.4 s, 3.4 s when 20 start at once.
     boot = (
