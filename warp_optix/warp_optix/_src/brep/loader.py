@@ -309,22 +309,28 @@ def split_elongated(
     patch: np.ndarray, rect: tuple, max_aspect: float = MAX_TRIMMED_ASPECT, splits: int = ELONGATED_SPLITS
 ):
     """Halve a homogeneous Bezier patch along its long direction until it is at most ``max_aspect``
-    times as long as wide (exact, de Casteljau): [(patch, rect), ...]."""
+    times as long as wide (exact, de Casteljau), at most ``splits`` times: [(patch, rect), ...].
+    Each halving about halves the long side, so the count is decided once, from the control net."""
     euclid = patch[..., :3] / patch[..., 3:4]
     ls, lt = _extent(euclid, 0), _extent(euclid, 1)
-    long_axis = 0 if ls >= lt else 1
-    short = min(ls, lt)
-    if splits <= 0 or short <= 0.0 or max(ls, lt) <= max_aspect * short:
+    short, long = min(ls, lt), max(ls, lt)
+    if splits <= 0 or short <= 0.0 or long <= max_aspect * short:
         return [(patch, rect)]
-    lo, hi = _split_bezier(patch, long_axis)
-    a0, a1, b0, b1 = rect
-    if long_axis == 0:
-        mid = 0.5 * (a0 + a1)
-        halves = ((lo, (a0, mid, b0, b1)), (hi, (mid, a1, b0, b1)))
-    else:
-        mid = 0.5 * (b0 + b1)
-        halves = ((lo, (a0, a1, b0, mid)), (hi, (a0, a1, mid, b1)))
-    return [piece for half in halves for piece in split_elongated(*half, max_aspect, splits - 1)]
+    count = min(splits, int(math.ceil(math.log2(long / (max_aspect * short)))))
+    axis = 0 if ls >= lt else 1
+    pieces = [(patch, rect)]
+    for _ in range(count):
+        halves = []
+        for piece, (a0, a1, b0, b1) in pieces:
+            lo, hi = _split_bezier(piece, axis)
+            if axis == 0:
+                mid = 0.5 * (a0 + a1)
+                halves += [(lo, (a0, mid, b0, b1)), (hi, (mid, a1, b0, b1))]
+            else:
+                mid = 0.5 * (b0 + b1)
+                halves += [(lo, (a0, a1, b0, mid)), (hi, (a0, a1, mid, b1))]
+        pieces = halves
+    return pieces
 
 
 def _elevate(pw: np.ndarray, axis: int) -> np.ndarray:
