@@ -220,6 +220,41 @@ def _split_bezier(pw: np.ndarray, axis: int):
     return np.moveaxis(np.stack(left), 0, axis), np.moveaxis(np.stack(right[::-1]), 0, axis)
 
 
+# Trimmed faces: sub-patches longer than this many times their width are halved along their length
+# (at most ELONGATED_SPLITS times), so trim culling of whole sub-patches and of shell cells
+# (proxy._nurbs_keep) can drop the parts of long strips that a trim cuts away.
+MAX_TRIMMED_ASPECT = 4.0
+ELONGATED_SPLITS = 3
+
+
+def _extent(points: np.ndarray, axis: int) -> float:
+    """Longest control polyline of the patch along ``axis`` (Euclidean points)."""
+    steps = np.diff(points, axis=axis)
+    return float(np.max(np.sum(np.linalg.norm(steps, axis=-1), axis=axis)))
+
+
+def split_elongated(
+    patch: np.ndarray, rect: tuple, max_aspect: float = MAX_TRIMMED_ASPECT, splits: int = ELONGATED_SPLITS
+):
+    """Halve a homogeneous Bezier patch along its long direction until it is at most ``max_aspect``
+    times as long as wide (exact, de Casteljau): [(patch, rect), ...]."""
+    euclid = patch[..., :3] / patch[..., 3:4]
+    ls, lt = _extent(euclid, 0), _extent(euclid, 1)
+    long_axis = 0 if ls >= lt else 1
+    short = min(ls, lt)
+    if splits <= 0 or short <= 0.0 or max(ls, lt) <= max_aspect * short:
+        return [(patch, rect)]
+    lo, hi = _split_bezier(patch, long_axis)
+    a0, a1, b0, b1 = rect
+    if long_axis == 0:
+        mid = 0.5 * (a0 + a1)
+        halves = ((lo, (a0, mid, b0, b1)), (hi, (mid, a1, b0, b1)))
+    else:
+        mid = 0.5 * (b0 + b1)
+        halves = ((lo, (a0, a1, b0, mid)), (hi, (a0, a1, mid, b1)))
+    return [piece for half in halves for piece in split_elongated(*half, max_aspect, splits - 1)]
+
+
 def _elevate(pw: np.ndarray, axis: int) -> np.ndarray:
     """Raise a Bezier patch's degree by one along ``axis``; the surface is unchanged."""
     p = np.moveaxis(pw, axis, 0)
@@ -1054,7 +1089,10 @@ def load_brep_prim(
             prim_tol.append(0.0)
             continue
         urng = face_range[f]
-        for patch, rect in bezier_subpatches(surface.nurbs, flat_tol * diag, max_depth):
+        pieces = bezier_subpatches(surface.nurbs, flat_tol * diag, max_depth)
+        if face_flags[f] & FLAG_TRIMMED:
+            pieces = [piece for patch, rect in pieces for piece in split_elongated(patch, rect)]
+        for patch, rect in pieces:
             if rect[1] < urng[0] or rect[0] > urng[1] or rect[3] < urng[2] or rect[2] > urng[3]:
                 continue  # outside the face's trimmed domain
             if f in patch_trims and _patch_outside_trim(rect, *patch_trims[f]):

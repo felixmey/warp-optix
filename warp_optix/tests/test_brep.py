@@ -698,6 +698,34 @@ def test_trimmed_nurbs_shells_drop_cells_outside_the_trim(tmp_path, monkeypatch)
         assert all((ii * proxy.GRID + jj) in kept for ii, jj in zip(i[inside], j[inside]))
 
 
+def test_elongated_patches_split_exactly():
+    """split_elongated halves a long rational Bezier patch along its length into pieces that are the
+    same surface over their parameter rectangles, each at most MAX_TRIMMED_ASPECT long."""
+    rng = np.random.default_rng(5)
+    s = np.linspace(0.0, 1.0, 4)[:, None]
+    points = np.zeros((4, 2, 3))
+    points[:, :, 0] = 20.0 * s  # 20 long along s, 1 wide along t, curved
+    points[:, 1, 1] = 1.0
+    points[:, :, 2] = (rng.uniform(-0.5, 0.5, 4))[:, None]
+    weights = rng.uniform(0.5, 2.0, (4, 2))
+    pw = np.concatenate([points * weights[..., None], weights[..., None]], -1)
+    pieces = loader.split_elongated(pw, (2.0, 4.0, 10.0, 11.0))
+    assert 1 < len(pieces) <= 2**loader.ELONGATED_SPLITS
+    assert sum((r[1] - r[0]) * (r[3] - r[2]) for _, r in pieces) == pytest.approx(2.0)
+
+    def evaluate(net, a, b):
+        p, q = net.shape[0] - 1, net.shape[1] - 1
+        bu = np.array([math.comb(p, i) * a**i * (1 - a) ** (p - i) for i in range(p + 1)])
+        bv = np.array([math.comb(q, j) * b**j * (1 - b) ** (q - j) for j in range(q + 1)])
+        h = np.einsum("i,j,ijk->k", bu, bv, net)
+        return h[:3] / h[3]
+
+    for net, (a0, a1, b0, b1) in pieces:
+        for a, b in rng.uniform(0.0, 1.0, (8, 2)):
+            u, v = a0 + a * (a1 - a0), b0 + b * (b1 - b0)
+            np.testing.assert_allclose(evaluate(net, a, b), evaluate(pw, (u - 2.0) / 2.0, v - 10.0), atol=1e-9)
+
+
 def test_tori_get_their_own_intersection_program():
     from warp_optix._src.pathtracing.scene import brep_sbt_indices  # noqa: PLC0415
 
