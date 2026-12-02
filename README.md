@@ -403,9 +403,9 @@ With a warm Warp kernel cache, the suite runs in a few seconds.
 
 ## License
 
-The Warp integration is licensed under [Apache-2.0](LICENSE.md). `src/extension.cpp`,
-`src/pyoptix_compat.h`, and `CMakeLists.txt` are licensed under [BSD-3-Clause](LICENSE.txt). The
-bundled OptiX headers retain their [NVIDIA SDK terms](OptiX_LICENSE.txt), and their redistribution,
+warp-optix is licensed under [Apache-2.0](LICENSE). `src/pyoptix_compat.h` contains wrapper
+definitions derived from otk-pyoptix and retains its
+[BSD-3-Clause license](licenses/otk-pyoptix-LICENSE.txt). The bundled OptiX headers retain their [NVIDIA SDK terms](OptiX_LICENSE.txt), and their redistribution,
 unmodified, in this package has been approved. See the [third-party notices](THIRD_PARTY_NOTICES.txt)
 for other components.
 

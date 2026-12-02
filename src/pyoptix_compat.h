@@ -7,6 +7,20 @@
 // bridge. No PyOptiX types are registered by our extension. At import we verify
 // the registered type identities, sizes, and binding ABI before accessing them.
 // Replace this bridge with upstream capsules when they become available.
+//
+// This is the only file in warp-optix derived from otk-pyoptix
+// (https://github.com/NVIDIA/otk-pyoptix). Its license is in
+// licenses/otk-pyoptix-LICENSE.txt.
+#define IF_OPTIX72(code) code
+#define IF_OPTIX74(code) code
+#define COMMA ,
+#define PYOPTIX_CHECK(call)                                                                                            \
+    do {                                                                                                               \
+        OptixResult result = (call);                                                                                   \
+        if (result != OPTIX_SUCCESS)                                                                                   \
+            throw std::runtime_error(optixGetErrorString(result));                                                     \
+    } while (0)
+
 namespace pyoptix {
 struct DeviceContext {
     OptixDeviceContext deviceContext = 0;
@@ -132,5 +146,26 @@ struct ModuleCompileOptions {
     std::vector<OptixPayloadType> payloadTypes;
 #endif
 };
+
+// Upstream 9.1.2's ModuleCompileOptions::sync() returns before forwarding this
+// metadata; this is its body without the early return.
+inline void sync_module_options(ModuleCompileOptions& options) {
+    options.boundValues.clear();
+    options.boundValues.reserve(options.pyboundValues.size());
+    for (auto& value : options.pyboundValues) {
+        value.sync();
+        options.boundValues.push_back(value.entry);
+    }
+    options.options.boundValues = options.boundValues.empty() ? nullptr : options.boundValues.data();
+    options.options.numBoundValues = static_cast<unsigned int>(options.boundValues.size());
+    options.payloadTypes.clear();
+    options.payloadTypes.reserve(options.pypayloadTypes.size());
+    for (auto& payload : options.pypayloadTypes) {
+        payload.sync();
+        options.payloadTypes.push_back(payload.payload_type);
+    }
+    options.options.payloadTypes = options.payloadTypes.empty() ? nullptr : options.payloadTypes.data();
+    options.options.numPayloadTypes = static_cast<unsigned int>(options.payloadTypes.size());
+}
 
 } // namespace pyoptix

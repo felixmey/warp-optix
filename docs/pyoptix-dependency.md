@@ -31,9 +31,10 @@ uses private extension helpers for the unbound temporal denoiser fields, and
 cooperative-vector operations are module functions that take the context.
 
 The dependency does not expose native handles or a C interface.
-`src/pyoptix_compat.h` contains four upstream wrapper definitions
-for cross-module pybind11 casts. These are private ABI, not a general plugin
-interface. The package checks the dependency version and the extension checks
+`src/pyoptix_compat.h` contains five upstream wrapper definitions
+for cross-module pybind11 casts, the upstream error-check macro, and the
+repaired `ModuleCompileOptions.sync()` body used by `native.moduleCreate`.
+These are private ABI, not a general plugin interface. The package checks the dependency version and the extension checks
 registered type identities and sizes before accessing objects. Different
 pybind11 major versions or incompatible C++ ABIs fail with an import error.
 Current source builds use pybind11 3.x. A public borrowed-handle/capsule API
@@ -41,7 +42,7 @@ upstream would allow the private wrapper bridge to be removed.
 
 When updating PyOptiX:
 
-1. Compare those four wrapper definitions with the released dependency and
+1. Compare those five wrapper definitions with the released dependency and
    align the pinned version, OptiX headers, and supported build ABI.
 2. Remove supplemental operations or repairs that upstream now provides.
 3. Run `python -m pytest warp_optix/tests`, build the wheel, and test
@@ -53,7 +54,8 @@ When updating PyOptiX:
    `optix/_optix`, and a top-level replacement `optix` package are not.
 
 Runnable samples live in `examples/`; dependency and supplemental-binding regressions live
-in `warp_optix/tests`. Licenses for extracted binding code are retained.
+in `warp_optix/tests`. `src/pyoptix_compat.h` is the only otk-pyoptix-derived source and keeps its
+BSD-3-Clause license in `licenses/otk-pyoptix-LICENSE.txt`.
 OptiX SDK 9.1.0 headers are fetched for compilation and installed unmodified
 under `warp_optix/include`, together with the upstream SDK license, in every
 wheel. Runtime lookup uses the package directory or, for editable

@@ -1,7 +1,5 @@
-# Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
-# SPDX-License-Identifier: BSD-3-Clause
-# Use of this source code is governed by a BSD-style
-# license that can be found in LICENSE.txt.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 cmake_minimum_required(VERSION 3.17...3.31)
 

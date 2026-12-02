@@ -2,7 +2,8 @@ warp-optix third-party notices
 =============================
 
 Licenses apply to their respective components. The Apache-2.0 license for
-Warp integration does not relicense SDK components or extracted BSD sources.
+warp-optix does not relicense SDK components or the otk-pyoptix-derived
+src/pyoptix_compat.h.
 
 OptiX
 -----
@@ -28,19 +29,19 @@ upstream license and additional notices in licenses/pybind11-LICENSE.txt
 otk-pyoptix / PyOptiX
 --------------------
 https://github.com/NVIDIA/otk-pyoptix
-Runtime dependency: pyoptix==9.1.1. License: BSD-3-Clause.
+Runtime dependency: pyoptix==9.1.2. License: BSD-3-Clause.
 Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
 warp-optix depends on the separately installed PyOptiX package for standard
-bindings. src/extension.cpp contains supplemental bindings derived from
-otk-pyoptix; src/pyoptix_compat.h contains upstream wrapper definitions
-for ABI access. These files and the otk-pyoptix-derived CMakeLists.txt are
-licensed under BSD-3-Clause. Full terms are in LICENSE.txt.
+bindings. src/pyoptix_compat.h contains upstream wrapper definitions and
+helpers for ABI access; it is compiled into the warp_optix._ext extension.
+It is licensed under BSD-3-Clause. Full terms are in
+licenses/otk-pyoptix-LICENSE.txt.
 
 vk_denoise_dlssrr adaptation
 ---------------------------
 https://github.com/nvpro-samples/vk_denoise_dlssrr
 Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
-License: Apache-2.0; full terms are in LICENSE.md.
+License: Apache-2.0; full terms are in LICENSE.
 The Warp/OptiX path tracer adapts the sample's rendering and render-guide
 approach. Local modifications translate shader operations to Python/Warp,
 replace Vulkan execution with OptiX/CUDA, and extend scene/material handling.
@@ -65,7 +66,7 @@ used to start the port was not recorded.
 nvpro_core adaptations used by the path tracer
 ---------------------------------------------
 https://github.com/nvpro-samples/nvpro_core
-License: Apache-2.0; full terms are in LICENSE.md.
+License: Apache-2.0; full terms are in LICENSE.
 Original file-specific NVIDIA copyright and license notices are reproduced
 in licenses/nvpro_core-NOTICE.txt and identified in adapted source headers.
 Comparison reference: bc19d6ac3ef62938d0ea0e099735878457ce1b6e.

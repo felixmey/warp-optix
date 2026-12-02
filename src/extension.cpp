@@ -1,5 +1,5 @@
-// Copyright (c) 2022 NVIDIA CORPORATION All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
 // Supplemental bindings only. Standard OptiX bindings come from pyoptix.
 
 #include <pybind11/pybind11.h>
@@ -29,15 +29,7 @@ static_assert(OPTIX_VERSION == 90100, "OptiX SDK version mismatch: the PyOptiX w
 #include <vector>
 
 namespace py = pybind11;
-#define IF_OPTIX72(code) code
-#define IF_OPTIX74(code) code
-#define COMMA ,
-#define PYOPTIX_CHECK(call)                                                                                            \
-    do {                                                                                                               \
-        OptixResult result = (call);                                                                                   \
-        if (result != OPTIX_SUCCESS)                                                                                   \
-            throw std::runtime_error(optixGetErrorString(result));                                                     \
-    } while (0)
+// BSD-3-Clause: wrapper definitions and helpers derived from otk-pyoptix.
 #include "pyoptix_compat.h"
 
 namespace {
@@ -197,26 +189,6 @@ template <typename T> void require_upstream_type(py::handle cls) {
     }
 }
 
-void sync_module_options(pyoptix::ModuleCompileOptions& options) {
-    // Upstream 9.1.2's sync() returns before forwarding this metadata.
-    options.boundValues.clear();
-    options.boundValues.reserve(options.pyboundValues.size());
-    for (auto& value : options.pyboundValues) {
-        value.sync();
-        options.boundValues.push_back(value.entry);
-    }
-    options.options.boundValues = options.boundValues.empty() ? nullptr : options.boundValues.data();
-    options.options.numBoundValues = static_cast<unsigned int>(options.boundValues.size());
-    options.payloadTypes.clear();
-    options.payloadTypes.reserve(options.pypayloadTypes.size());
-    for (auto& payload : options.pypayloadTypes) {
-        payload.sync();
-        options.payloadTypes.push_back(payload.payload_type);
-    }
-    options.options.payloadTypes = options.payloadTypes.empty() ? nullptr : options.payloadTypes.data();
-    options.options.numPayloadTypes = static_cast<unsigned int>(options.payloadTypes.size());
-}
-
 void validate_pyoptix_bindings(py::module_ upstream) {
     const py::tuple upstream_version = upstream.attr("version")();
     if (!upstream_version.equal(optix_version())) {
@@ -255,7 +227,7 @@ PYBIND11_MODULE(_ext, m) {
     m.doc() = "Additional OptiX bindings for the pyoptix dependency";
     m.def("optix_version", &optix_version, "OptiX SDK version used to compile this supplemental extension.");
     m.def("validate_pyoptix_bindings", &validate_pyoptix_bindings);
-    m.def("sync_module_options", &sync_module_options);
+    m.def("sync_module_options", &pyoptix::sync_module_options);
     bind_clusters(m);
     m.def("getCoopVecProperty", [](const pyoptix::DeviceContext& context) {
         ensure_optix_initialized();

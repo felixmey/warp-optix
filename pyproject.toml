@@ -14,7 +14,7 @@ description = "Warp ray tracing with PyOptiX"
 readme = "docs/pypi.md"
 requires-python = ">=3.12,<3.13"
 license = "Apache-2.0 AND BSD-3-Clause AND LicenseRef-NVIDIA-OptiX"
-license-files = ["LICENSE.md", "LICENSE.txt", "OptiX_LICENSE.txt", "THIRD_PARTY_NOTICES.txt", "licenses/*.txt"]
+license-files = ["LICENSE", "OptiX_LICENSE.txt", "THIRD_PARTY_NOTICES.txt", "licenses/*.txt"]
 authors = [
     {name = "NVIDIA Corporation"},
 ]
@@ -180,7 +180,7 @@ exclude = [
 ]
 
 [tool.typos.files]
-extend-exclude = ["third_party", "uv.lock", "licenses", "*_LICENSE.txt", "LICENSE.*"]
+extend-exclude = ["third_party", "uv.lock", "licenses", "*_LICENSE.txt", "LICENSE"]
 
 [tool.typos.default.extend-words]
 CLAS = "CLAS"

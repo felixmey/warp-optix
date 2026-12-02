@@ -60,8 +60,9 @@ for updates. Report security vulnerabilities privately using the
 
 ## License
 
-Warp integration uses [Apache-2.0](https://github.com/NVIDIA/warp-optix/blob/main/LICENSE.md);
-supplemental bindings use [BSD-3-Clause](https://github.com/NVIDIA/warp-optix/blob/main/LICENSE.txt).
+warp-optix is licensed under [Apache-2.0](https://github.com/NVIDIA/warp-optix/blob/main/LICENSE).
+Wrapper definitions derived from otk-pyoptix retain their
+[BSD-3-Clause license](https://github.com/NVIDIA/warp-optix/blob/main/licenses/otk-pyoptix-LICENSE.txt).
 Bundled OptiX headers retain their
 [NVIDIA SDK terms](https://github.com/NVIDIA/warp-optix/blob/main/OptiX_LICENSE.txt).
 See [third-party notices](https://github.com/NVIDIA/warp-optix/blob/main/THIRD_PARTY_NOTICES.txt)
