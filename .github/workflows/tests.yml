@@ -25,6 +25,8 @@ concurrency:
 jobs:
   gpu:
     name: ${{ matrix.os-name }}
+    # GPU runners are only available to the upstream repository.
+    if: github.repository == 'NVIDIA/warp-optix'
     strategy:
       fail-fast: false
       matrix:
